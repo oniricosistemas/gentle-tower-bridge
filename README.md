@@ -12,6 +12,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/oniricosistemas/gentle-tower-bridge/actions/workflows/test.yml"><img src="https://github.com/oniricosistemas/gentle-tower-bridge/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F095C8?style=for-the-badge&labelColor=1A1218" alt="MIT license"></a>
   <a href="https://github.com/Gentleman-Programming/gentle-shell"><img src="https://img.shields.io/badge/Gentle%20Shell-extension-F095C8?style=for-the-badge&labelColor=1A1218" alt="Gentle Shell extension"></a>
   <img src="https://img.shields.io/badge/API-read--only-D7A0B8?style=for-the-badge&labelColor=1A1218" alt="Read-only API">
