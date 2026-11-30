@@ -260,8 +260,15 @@ test("synthetic real Tower and gateway through extension: pair, reads, loss, res
   }
   const oldGateway = gateway;
   const first = await openStream();
+  let unsubscribeInvalidation;
+  const invalidated = new Promise(resolve => {
+    unsubscribeInvalidation = tower.subscribeInvalidation(() => {
+      unsubscribeInvalidation();
+      resolve();
+    });
+  });
   tower.child.kill("SIGKILL");
-  await first.closed;
+  await Promise.all([first.closed, invalidated]);
   assert.equal(tower.getTarget(), undefined);
   assert.equal((await request("/api/sessions", token)).status, 400);
   await command("start");
