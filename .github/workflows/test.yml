@@ -27,5 +27,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run tests
+      # This package intentionally has no install-time dependencies or lockfile.
+      # Its Pi integration is host-provided through peerDependencies; tests use Node built-ins.
+      - name: Run dependency-free tests
         run: npm test
