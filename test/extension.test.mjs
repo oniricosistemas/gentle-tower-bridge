@@ -94,6 +94,41 @@ test("registers lifecycle-safe Tower Bridge commands", async () => {
   assert.deepEqual(harness.towerCalls, ["start", "stop", "stop"]);
 });
 
+test("experimental insecure LAN start and status emit the fixed interception warning", async () => {
+  const warning = "EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.";
+  const seen = [];
+  const gatewayOptions = {
+    bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080",
+    origins: [], allowInsecureLanBind: true,
+  };
+  const harness = createHarness({
+    gatewayOptions,
+    gatewayFactory(options) {
+      seen.push(options);
+      return { listen: async () => ({ address: "192.168.1.20", port: 8080 }), close: async () => {} };
+    },
+  });
+  const command = harness.commands.get("tower-bridge");
+
+  await command.handler("start", harness.ctx);
+  assert.equal(seen.length, 1);
+  assert.deepEqual({
+    bindHost: seen[0].bindHost, port: seen[0].port, authority: seen[0].authority,
+    origins: seen[0].origins, allowInsecureLanBind: seen[0].allowInsecureLanBind,
+  }, gatewayOptions);
+  assert.deepEqual(harness.notifications.slice(-2), [
+    ["Tower Bridge started on 127.0.0.1:4123. Gateway on 192.168.1.20:8080.", "info"],
+    [warning, "warning"],
+  ]);
+
+  await command.handler("status", harness.ctx);
+  assert.deepEqual(harness.notifications.slice(-2), [
+    ["Tower Bridge is running on 127.0.0.1:4123. Gateway on 192.168.1.20:8080.", "info"],
+    [warning, "warning"],
+  ]);
+  assert.equal(JSON.stringify(harness.notifications).includes("upstream-secret-token"), false);
+});
+
 test("local pairing, status and revocation never notify credentials or bearer tokens", async () => {
   const auth = new DeviceAuth();
   const harness = createHarness({ auth });

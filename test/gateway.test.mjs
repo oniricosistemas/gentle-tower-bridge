@@ -21,9 +21,9 @@ function fixture(options = {}) {
   return { auth, calls, gateway };
 }
 async function invoke(gateway, options = {}) {
-  const { method = "GET", url = "/api/sessions", headers = [], body = "", address = "10.0.0.2" } = options;
+  const { method = "GET", url = "/api/sessions", headers = [], body = "", address = "10.0.0.2", host = authority } = options;
   const req = Readable.from(body ? [Buffer.from(body)] : []);
-  Object.assign(req, { method, url, rawHeaders: ["Host", authority, ...headers],
+  Object.assign(req, { method, url, rawHeaders: ["Host", host, ...headers],
     socket: { remoteAddress: address } });
   let bytes = 0;
   const res = { headers: {}, setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
@@ -316,6 +316,78 @@ test("listen rejects wildcard and implicit VPN binding", async () => {
     { limits: { eventBytes: 1.5 } }, { setTimeout: 42 }, { clearTimeout: 42 }]) {
     assert.throws(() => fixture(options), /Invalid gateway configuration/);
   }
+});
+
+test("experimental insecure LAN binding requires a distinct acknowledgement and canonical private IPv4", () => {
+  for (const bindHost of [
+    "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254",
+    "192.168.0.1", "192.168.255.254",
+  ]) {
+    assert.doesNotThrow(() => fixture({
+      bindHost, port: 8080, authority: `${bindHost}:8080`, origins: [], allowInsecureLanBind: true,
+    }));
+  }
+
+  for (const bindHost of [
+    "0.0.0.0", "0.1.2.3", "9.255.255.255", "11.0.0.0", "100.64.0.1",
+    "127.0.0.1", "169.254.1.1", "172.15.255.255", "172.32.0.0",
+    "192.0.2.1", "192.167.255.255", "192.169.0.0", "224.0.0.1",
+    "255.255.255.255", "::1", "::ffff:192.168.1.1", "192.168.1.01",
+    "192.168.1", "192.168.1.1/24", "lan.example",
+  ]) {
+    assert.throws(() => fixture({
+      bindHost, port: 8080, authority: `${bindHost}:8080`, origins: [], allowInsecureLanBind: true,
+    }), /Invalid gateway configuration/);
+  }
+
+  for (const options of [
+    { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080", origins: [] },
+    { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080", origins: [], allowInsecureLanBind: false },
+    { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080", origins: [], allowInsecureLanBind: "true" },
+    { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080", origins: undefined, allowInsecureLanBind: true },
+    { bindHost: "192.168.1.20", port: 8080, authority: undefined, origins: [], allowInsecureLanBind: true },
+    { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080", origins: [], allowVpnBind: true, allowInsecureLanBind: true },
+  ]) {
+    assert.throws(() => fixture(options), /Invalid gateway configuration/);
+  }
+});
+
+test("experimental LAN option does not change existing loopback or VPN admission", () => {
+  assert.doesNotThrow(() => fixture());
+  assert.doesNotThrow(() => fixture({ allowInsecureLanBind: false }));
+  assert.doesNotThrow(() => fixture({ allowInsecureLanBind: "false" }));
+  assert.doesNotThrow(() => fixture({
+    bindHost: "203.0.113.10", port: 8080, authority: "203.0.113.10:8080", origins: [], allowVpnBind: true,
+  }));
+  assert.throws(() => fixture({
+    bindHost: "127.0.0.1", port: 8080, authority: "127.0.0.1:8080", origins: [], allowInsecureLanBind: true,
+  }), /Invalid gateway configuration/);
+});
+
+test("experimental LAN bind uses the exact private interface and retains read-only admission", async () => {
+  const bindHost = "192.168.1.20";
+  const lanAuthority = `${bindHost}:8080`;
+  let listened;
+  const server = Object.assign(new EventEmitter(), {
+    address: () => ({ address: bindHost, family: "IPv4", port: 8080 }),
+    listen(port, host) { listened = { port, host }; queueMicrotask(() => this.emit("listening")); },
+    close(callback) { callback(); },
+    closeIdleConnections() {},
+    closeAllConnections() {},
+  });
+  const { auth, gateway, calls } = fixture({
+    bindHost, port: 8080, authority: lanAuthority, origins: [], allowInsecureLanBind: true,
+    serverFactory: () => server,
+  });
+  assert.deepEqual(await gateway.listen(), { address: bindHost, family: "IPv4", port: 8080 });
+  assert.deepEqual(listened, { port: 8080, host: bindHost });
+  const { token } = session(auth);
+  assert.equal((await invoke(gateway, { host: lanAuthority,
+    headers: ["Authorization", `Bearer ${token}`] })).statusCode, 200);
+  assertDenied(await invoke(gateway, { method: "POST", url: "/api/action", host: lanAuthority,
+    headers: ["Authorization", `Bearer ${token}`] }), [token]);
+  assert.equal(calls.length, 1);
+  await gateway.close();
 });
 
 function request(port, method, path, headers = {}, body) {
