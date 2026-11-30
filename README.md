@@ -1,12 +1,87 @@
-# Gentle Tower Bridge
+<p align="center">
+  <a href="https://github.com/Gentleman-Programming/gentle-shell">
+    <img src="https://raw.githubusercontent.com/Gentleman-Programming/gentle-shell/main/docs/assets/features/gentle-tower.png" width="880" alt="Gentle Tower running inside Gentle Shell">
+  </a>
+</p>
 
-Security-first remote access to Gentle Tower.
+<h1 align="center">Gentle Tower Bridge</h1>
 
-The project is intentionally staged:
+<p align="center">
+  <strong>Security-first, read-only remote access to Gentle Tower.</strong><br>
+  Pair trusted devices, inspect sessions, and stream bounded events without exposing Tower's internal capability token.
+</p>
 
-1. Private encrypted VPN access with a read-only remote surface (loopback for local checks). Direct LAN exposure is not supported; “LAN/VPN” describes the staged goal, not permission to bind an unprotected LAN.
-2. Explicit capabilities for selected actions after the read boundary is proven.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F095C8?style=for-the-badge&labelColor=1A1218" alt="MIT license"></a>
+  <a href="https://github.com/Gentleman-Programming/gentle-shell"><img src="https://img.shields.io/badge/Gentle%20Shell-extension-F095C8?style=for-the-badge&labelColor=1A1218" alt="Gentle Shell extension"></a>
+  <img src="https://img.shields.io/badge/API-read--only-D7A0B8?style=for-the-badge&labelColor=1A1218" alt="Read-only API">
+  <img src="https://img.shields.io/badge/network-VPN--only-D7A0B8?style=for-the-badge&labelColor=1A1218" alt="VPN-only network boundary">
+  <img src="https://img.shields.io/badge/tests-node%3Atest-F095C8?style=for-the-badge&labelColor=1A1218" alt="Tested with the Node.js test runner">
+</p>
+
+<p align="center">
+  <a href="https://github.com/Gentleman-Programming/gentle-ai">
+    <img width="260" src="https://raw.githubusercontent.com/Gentleman-Programming/gentle-ai/main/docs/assets/brand/built-with-gentle-ai.png" alt="Built with Gentle-AI">
+  </a>
+</p>
+
+> [!IMPORTANT]
+> The current bridge is for an explicitly configured **encrypted VPN**. Direct LAN exposure, wildcard binds, router port-forwarding, and public Internet listeners are not supported. The HTTP gateway does not provide TLS.
+
+## At a glance
+
+| Capability | Status |
+| --- | --- |
+| Local one-time device pairing | ✅ Supported |
+| Authenticated `GET /api/sessions` | ✅ Supported |
+| Authenticated, revocable `GET /api/events` SSE | ✅ Supported |
+| Capability-token containment | ✅ Enforced and tested |
+| Full Tower browser UI and static assets | ⏳ Deferred |
+| Remote actions, memory, and artifacts | ⏳ Deferred |
+| Direct LAN or Internet exposure | ❌ Unsupported |
+
+The delivery is intentionally staged:
+
+1. Private encrypted VPN access with a read-only remote surface; local checks remain loopback-only.
+2. Explicit, separately authorized capabilities only after the read boundary is proven.
 3. An outbound connector and Internet relay only after the local gateway is verified.
+
+## Quick path
+
+```bash
+# Clone and verify
+git clone https://github.com/oniricosistemas/gentle-tower-bridge.git
+cd gentle-tower-bridge
+npm test
+
+# Load temporarily for one Pi invocation
+pi -e "$PWD"
+```
+
+Inside Pi:
+
+```text
+/tower-bridge start
+/tower-bridge status
+/tower-bridge pair my-device
+/tower-bridge devices
+/tower-bridge revoke my-device
+/tower-bridge stop
+```
+
+The default listener remains on loopback and an ephemeral port. A remote pilot requires explicit VPN interface, authority, origin, and firewall configuration described in [Staged VPN-only rollout and rollback](#staged-vpn-only-rollout-and-rollback).
+
+## Read this next
+
+- [Current state](#current-state) — what the extension starts and how lifecycle cleanup works.
+- [Installation and removal](#pi-installation-and-removal) — temporary and persistent Pi loading.
+- [Installed Tower compatibility check](#opt-in-installed-tower-compatibility-check) — isolated, opt-in runtime proof.
+- [Evidence levels and proof limits](#evidence-levels-and-proof-limits) — what each check does and does not prove.
+- [Local device authentication](#local-device-authentication) — pairing, sessions, expiry, and revocation.
+- [Read-only boundary](#read-only-boundary) — the exact admitted HTTP surface.
+- [Gateway core](#standalone-vpn-only-gateway-core) — embedding and deployment configuration.
+- [SSE contract](#sse-contract) — bounded streaming and cancellation behavior.
+- [Security policy](SECURITY.md) — threat boundary, rollout gates, and rollback.
 
 ## Current state
 
@@ -145,3 +220,21 @@ npm test
 ```
 
 The package uses Node's built-in test runner and has no runtime dependency outside the Pi host.
+
+Before proposing a change, preserve the fail-closed defaults: loopback by default, explicit non-loopback configuration, exact authorities/origins, bounded operations, generic errors, and no capability data in diagnostics. Keep tests and documentation with the behavior they describe.
+
+## Built with Gentle Shell
+
+This extension was designed and verified with [Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell) and the [Gentle AI](https://github.com/Gentleman-Programming/gentle-ai) development workflow.
+
+<p align="center">
+  <a href="https://github.com/Gentleman-Programming/gentle-ai">
+    <img width="280" src="https://raw.githubusercontent.com/Gentleman-Programming/gentle-ai/main/docs/assets/brand/built-with-gentle-ai.png" alt="Built with Gentle-AI">
+  </a>
+</p>
+
+Gentle Tower Bridge is an independent community extension and is not an official security boundary or hosted service of the Gentle Shell project.
+
+## License
+
+[MIT](LICENSE) © Gentle Tower Bridge contributors.
