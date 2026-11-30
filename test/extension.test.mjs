@@ -1,0 +1,383 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { registerTowerBridge } from "../src/extension.mjs";
+import { DeviceAuth } from "../src/device-auth.mjs";
+
+function createHarness(options = {}) {
+  const commands = new Map();
+  const hooks = new Map();
+  const notifications = [];
+  const towerCalls = [];
+  let target;
+  const tower = {
+    getTarget() {
+      return target;
+    },
+    async start() {
+      towerCalls.push("start");
+      target = {
+        schema: "gentle-shell.tower/v1",
+        host: "127.0.0.1",
+        port: 4123,
+        url: "http://127.0.0.1:4123/upstream-secret-token/",
+      };
+      return target;
+    },
+    async stop() {
+      towerCalls.push("stop");
+      const stopped = target !== undefined;
+      target = undefined;
+      return stopped;
+    },
+  };
+
+  registerTowerBridge(
+    {
+      on(event, handler) {
+        hooks.set(event, handler);
+      },
+      registerCommand(name, command) {
+        commands.set(name, command);
+      },
+    },
+    { tower, gatewayFactory: () => ({ listen: async () => ({ address: "127.0.0.1", port: 8080 }), close: async () => {} }), ...options },
+  );
+
+  const ctx = {
+    ui: {
+      notify(message, level) {
+        notifications.push([message, level]);
+      },
+    },
+  };
+
+  return { commands, ctx, hooks, notifications, towerCalls };
+}
+
+test("registers lifecycle-safe Tower Bridge commands", async () => {
+  const harness = createHarness();
+  const command = harness.commands.get("tower-bridge");
+
+  assert.ok(command);
+  assert.deepEqual([...harness.hooks.keys()], ["session_shutdown"]);
+
+  await command.handler("status", harness.ctx);
+  assert.deepEqual(harness.notifications.pop(), ["Tower Bridge is stopped.", "info"]);
+
+  await command.handler("start", harness.ctx);
+  assert.deepEqual(harness.notifications.pop(), [
+    "Tower Bridge started on 127.0.0.1:4123. Gateway on 127.0.0.1:8080.",
+    "info",
+  ]);
+  assert.equal(
+    harness.notifications.flat().some((value) => String(value).includes("upstream-secret-token")),
+    false,
+  );
+
+  await command.handler("status", harness.ctx);
+  assert.deepEqual(harness.notifications.pop(), [
+    "Tower Bridge is running on 127.0.0.1:4123. Gateway on 127.0.0.1:8080.",
+    "info",
+  ]);
+
+  await command.handler("stop", harness.ctx);
+  assert.deepEqual(harness.notifications.pop(), ["Tower Bridge stopped.", "info"]);
+
+  await command.handler("unexpected", harness.ctx);
+  assert.deepEqual(harness.notifications.pop(), [
+    "Usage: /tower-bridge [start|stop|status|pair <device-id>|devices|revoke <device-id>]",
+    "error",
+  ]);
+
+  await harness.hooks.get("session_shutdown")();
+  assert.deepEqual(harness.towerCalls, ["start", "stop", "stop"]);
+});
+
+test("local pairing, status and revocation never notify credentials or bearer tokens", async () => {
+  const auth = new DeviceAuth();
+  const harness = createHarness({ auth });
+  const command = harness.commands.get("tower-bridge");
+  const delivered = [];
+  harness.ctx.ui.editor = async (title, value) => { delivered.push([title, value]); };
+  await command.handler("pair laptop", harness.ctx);
+  assert.equal(delivered.length, 1);
+  const credential = delivered[0][1];
+  const session = auth.exchangePairing(credential);
+  assert.ok(session);
+  await command.handler("devices", harness.ctx);
+  assert.deepEqual(harness.notifications.at(-1), [
+    `Tower Bridge devices: ${JSON.stringify(auth.getStatus())}`, "info",
+  ]);
+  await command.handler("revoke laptop", harness.ctx);
+  assert.deepEqual(harness.notifications.at(-1), ["Tower Bridge device revoked.", "info"]);
+  assert.equal(auth.authenticate(session.token), null);
+  for (const secret of [credential, session.token, "upstream-secret-token"]) {
+    assert.equal(JSON.stringify(harness.notifications).includes(secret), false);
+  }
+  for (const input of ["pair", "revoke", "pair laptop extra", "start extra", "revoke laptop extra"]) {
+    await command.handler(input, harness.ctx);
+    assert.equal(harness.notifications.at(-1)[1], "error");
+  }
+  assert.deepEqual(harness.towerCalls, []);
+});
+
+test("pairing requires a private delivery UI and errors never echo input or secret errors", async () => {
+  const auth = new DeviceAuth();
+  const harness = createHarness({ auth });
+  const command = harness.commands.get("tower-bridge");
+  await command.handler("pair laptop", harness.ctx);
+  assert.deepEqual(auth.getStatus(), { pairings: [], sessions: [] });
+  assert.deepEqual(harness.notifications.at(-1), ["Tower Bridge pairing could not be created.", "error"]);
+  harness.ctx.ui.editor = async () => { throw new Error("secret-ui-error"); };
+  await command.handler("pair laptop", harness.ctx);
+  assert.equal(JSON.stringify(harness.notifications).includes("secret-ui-error"), false);
+  assert.deepEqual(auth.getStatus(), { pairings: [], sessions: [] });
+});
+
+test("integration shares starts, rolls back bind failure, orders stop and awaits shutdown", async () => {
+  const order = [];
+  let resolveListen, resolveClose, factories = 0;
+  const harness = createHarness({ gatewayFactory: () => {
+    factories++;
+    return { listen: () => new Promise(resolve => { resolveListen = resolve; }),
+      close: () => { order.push("gateway-close"); return new Promise(resolve => { resolveClose = resolve; }); } };
+  } });
+  const command = harness.commands.get("tower-bridge");
+  const a = command.handler("start", harness.ctx);
+  const b = command.handler("start", harness.ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(factories, 1);
+  resolveListen({ address: "127.0.0.1", port: 8080 });
+  await Promise.all([a, b]);
+  assert.deepEqual(harness.towerCalls, ["start"]);
+  const shutdown = harness.hooks.get("session_shutdown")();
+  const stop = command.handler("stop", harness.ctx);
+  const repeated = command.handler("stop", harness.ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(order, ["gateway-close"]);
+  assert.deepEqual(harness.towerCalls, ["start"]);
+  resolveClose();
+  await Promise.all([shutdown, stop, repeated]);
+  assert.deepEqual(harness.towerCalls, ["start", "stop"]);
+
+  const broken = createHarness({ gatewayFactory: () => ({
+    listen: async () => { throw Error("SECRET INTERNAL"); }, close: async () => {} }) });
+  await broken.commands.get("tower-bridge").handler("start", broken.ctx);
+  assert.deepEqual(broken.towerCalls, ["start", "stop"]);
+  assert.deepEqual(broken.notifications.at(-1), ["Tower Bridge could not start.", "error"]);
+  const failedCreation = createHarness({ gatewayFactory: () => { throw Error("SECRET FACTORY"); } });
+  await failedCreation.commands.get("tower-bridge").handler("start", failedCreation.ctx);
+  assert.deepEqual(failedCreation.towerCalls, ["start", "stop"]);
+  assert.deepEqual(failedCreation.notifications.at(-1), ["Tower Bridge could not start.", "error"]);
+});
+
+test("synthetic real Tower and gateway through extension: pair, reads, loss, restart, stop, shutdown", { timeout: 10000 }, async t => {
+  const { spawn } = await import("node:child_process");
+  const http = await import("node:http");
+  const { TowerProcess } = await import("../src/tower-process.mjs");
+  const { createGateway } = await import("../src/gateway.mjs");
+  const script = `
+    const http = require("node:http");
+    const prefix = "/syntheticCapability123456789/";
+    const server = http.createServer((req, res) => {
+      if (req.url === prefix + "api/sessions") {
+        res.writeHead(200, { "content-type": "application/json" }); res.end('{"sessions":[]}');
+      } else if (req.url === prefix + "api/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" }); res.write('data: ready\\n\\n');
+      } else { res.writeHead(404); res.end(); }
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const port = server.address().port;
+      console.log(JSON.stringify({ schema: "gentle-shell.tower/v1", host: "127.0.0.1", port,
+        url: "http://127.0.0.1:" + port + prefix }));
+    });
+    process.on("SIGTERM", () => { server.closeAllConnections(); server.close(); });
+  `;
+  const tower = new TowerProcess({ spawnProcess: () => spawn(process.execPath, ["-e", script],
+    { stdio: ["ignore", "pipe", "ignore"] }), stopTimeoutMs: 100, startupTimeoutMs: 2000 });
+  let gateway, bound;
+  const harness = createHarness({ tower, gatewayFactory: options => {
+    gateway = createGateway(options);
+    const listen = gateway.listen;
+    gateway.listen = async () => { bound = await listen(); return bound; };
+    return gateway;
+  } });
+  const command = input => harness.commands.get("tower-bridge").handler(input, harness.ctx);
+  t.after(async () => { await harness.hooks.get("session_shutdown")(); });
+  await Promise.all([command("start"), command("start")]);
+  assert.ok(tower.getTarget());
+  let credential;
+  harness.ctx.ui.editor = async (_title, text) => { credential = text; };
+  await command("pair synthetic");
+  const request = (path, token, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: bound.port, path,
+      method: body ? "POST" : "GET", headers: body ? { "content-type": "application/json",
+        "content-length": Buffer.byteLength(body) } : { authorization: `Bearer ${token}` } }, res => {
+      let text = ""; res.on("data", value => { text += value; });
+      res.on("end", () => resolve({ status: res.statusCode, text }));
+    });
+    req.on("error", reject); req.end(body);
+  });
+  const exchange = await request("/bridge/pair", undefined, JSON.stringify({ credential }));
+  assert.equal(exchange.status, 200);
+  let { token } = JSON.parse(exchange.text);
+  const denied = { status: 400, text: '{"error":"Request denied"}' };
+  for (const route of ["/api/sessions", "/api/events"]) {
+    assert.deepEqual(await request(route), denied);
+  }
+  assert.deepEqual(await request("/bridge/pair", undefined, JSON.stringify({ credential })), denied);
+  for (const route of ["/api/action", "/", "/index.html"]) {
+    assert.deepEqual(await request(route, token), denied);
+  }
+  assert.deepEqual(await request("/api/sessions", token), { status: 200, text: '{"sessions":[]}' });
+  // Do not assimilate the close promise while waiting for the initial event.
+  const openStream = () => new Promise((resolve, reject) => {
+    const req = http.get({ host: "127.0.0.1", port: bound.port, path: "/api/events",
+      headers: { authorization: `Bearer ${token}` } }, res => {
+      const closed = new Promise(done => res.once("close", done));
+      res.once("data", chunk => {
+        assert.equal(chunk.toString(), "data: ready\n\n"); resolve({ closed });
+      });
+    });
+    req.on("error", reject);
+  });
+  const revoked = await openStream();
+  const oldToken = token;
+  await command("revoke synthetic");
+  await revoked.closed;
+  for (const route of ["/api/sessions", "/api/events"]) {
+    assert.deepEqual(await request(route, oldToken), denied);
+  }
+  await command("pair synthetic");
+  const fresh = await request("/bridge/pair", undefined, JSON.stringify({ credential }));
+  assert.equal(fresh.status, 200);
+  token = JSON.parse(fresh.text).token;
+  assert.equal(token !== oldToken, true);
+  assert.deepEqual(await request("/api/sessions", token), { status: 200, text: '{"sessions":[]}' });
+  for (const route of ["/api/sessions", "/api/events"]) {
+    assert.deepEqual(await request(route, oldToken), denied);
+  }
+  const oldGateway = gateway;
+  const first = await openStream();
+  tower.child.kill("SIGKILL");
+  await first.closed;
+  assert.equal(tower.getTarget(), undefined);
+  assert.equal((await request("/api/sessions", token)).status, 400);
+  await command("start");
+  assert.equal(gateway, oldGateway);
+  assert.equal((await request("/api/sessions", token)).status, 200);
+  const second = await openStream();
+  await Promise.all([command("stop"), second.closed]);
+  assert.equal(tower.getTarget(), undefined);
+  assert.equal(gateway.server.listening, false);
+  await assert.rejects(request("/api/sessions", token), { code: "ECONNREFUSED" });
+  await command("stop");
+  await command("start");
+  const third = await openStream();
+  await Promise.all([harness.hooks.get("session_shutdown")(), third.closed]);
+  assert.equal(tower.getTarget(), undefined);
+  assert.equal(gateway.server.listening, false);
+  await assert.rejects(request("/api/sessions", token), { code: "ECONNREFUSED" });
+  for (const secret of [credential, token, oldToken, "syntheticCapability123456789"]) {
+    assert.equal(JSON.stringify(harness.notifications).includes(secret), false);
+  }
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function silentStartupHarness() {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const { TowerProcess } = await import("../src/tower-process.mjs");
+  const children = [], order = [];
+  const announcement = { schema: "gentle-shell.tower/v1", host: "127.0.0.1", port: 4123,
+    url: "http://127.0.0.1:4123/secretCapability123456789/" };
+  const tower = new TowerProcess({ startupTimeoutMs: 1000, stopTimeoutMs: 10,
+    spawnProcess() {
+      const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), exitCode: null,
+        kill(signal) {
+          order.push(signal);
+          queueMicrotask(() => { child.exitCode = 0; child.emit("exit", 0, signal); });
+        } });
+      children.push(child);
+      return child;
+    } });
+  let listens = 0;
+  const harness = createHarness({ tower, gatewayFactory: () => ({
+    listen: async () => { listens++; return { address: "127.0.0.1", port: 8080 }; },
+    close: async () => { order.push("gateway-close"); },
+  }) });
+  const command = input => harness.commands.get("tower-bridge").handler(input, harness.ctx);
+  return { ...harness, command, tower, children, order, listens: () => listens,
+    ready: child => child.stdout.write(JSON.stringify(announcement) + "\n") };
+}
+
+for (const shutdown of [false, true]) {
+  test(`silent Tower startup is cancelled promptly by ${shutdown ? "shutdown" : "stop"}`, async t => {
+    const h = await silentStartupHarness();
+    t.after(() => h.hooks.get("session_shutdown")());
+    const start = h.command("start");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.children.length, 1);
+    const stop = shutdown ? h.hooks.get("session_shutdown")() : h.command("stop");
+    // Cancellation must be invoked before yielding, not after readiness/timeout.
+    assert.deepEqual(h.order, ["SIGTERM"]);
+    h.ready(h.children[0]); // Late readiness must never authorize a listener.
+    await Promise.all([start, stop]);
+    assert.equal(h.tower.child, undefined);
+    assert.equal(h.tower.getTarget(), undefined);
+    assert.equal(h.listens(), 0);
+    assert.equal(JSON.stringify(h.notifications).includes("secretCapability"), false);
+    assert.ok(h.notifications.some(([text]) => text === "Tower Bridge could not start."));
+  });
+}
+
+test("stop during deferred gateway listen closes promptly before Tower and ignores late completion", async () => {
+  const listen = deferred(), closing = deferred(), order = [];
+  let admission = false, closed = false;
+  const h = createHarness({ gatewayFactory: () => ({
+    listen: async () => { await listen.promise; if (!closed) admission = true; return { address: "127.0.0.1", port: 8080 }; },
+    close: () => { order.push("gateway-close"); closed = true; admission = false; return closing.promise; },
+  }) });
+  const command = input => h.commands.get("tower-bridge").handler(input, h.ctx);
+  const start = command("start");
+  await new Promise(resolve => setImmediate(resolve));
+  const stop = command("stop");
+  assert.deepEqual(order, ["gateway-close"]);
+  assert.deepEqual(h.towerCalls, ["start"]);
+  closing.resolve();
+  await stop; // Listen is deliberately still unresolved.
+  assert.deepEqual(h.towerCalls, ["start", "stop"]);
+  listen.resolve();
+  await start;
+  assert.equal(admission, false);
+  assert.equal(h.notifications.some(([text]) => text.startsWith("Tower Bridge started")), false);
+  assert.equal(JSON.stringify(h.notifications).includes("upstream-secret-token"), false);
+});
+
+test("start immediately after stop waits for cleanup then shares exactly one fresh generation", async t => {
+  const h = await silentStartupHarness();
+  t.after(() => h.hooks.get("session_shutdown")());
+  const old = h.command("start");
+  await new Promise(resolve => setImmediate(resolve));
+  const stop = h.command("stop");
+  const fresh = h.command("start"), concurrent = h.command("start");
+  await stop;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.children.length, 2);
+  assert.equal(h.listens(), 0);
+  h.ready(h.children[0]);
+  assert.equal(h.listens(), 0);
+  h.ready(h.children[1]);
+  await Promise.all([old, fresh, concurrent]);
+  assert.equal(h.children.length, 2);
+  assert.equal(h.tower.child, h.children[1]);
+  assert.equal(h.listens(), 1);
+  assert.equal(h.notifications.filter(([text]) => text.startsWith("Tower Bridge started")).length, 2);
+  assert.equal(JSON.stringify(h.notifications).includes("secretCapability"), false);
+});

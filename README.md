@@ -1,0 +1,147 @@
+# Gentle Tower Bridge
+
+Security-first remote access to Gentle Tower.
+
+The project is intentionally staged:
+
+1. Private encrypted VPN access with a read-only remote surface (loopback for local checks). Direct LAN exposure is not supported; “LAN/VPN” describes the staged goal, not permission to bind an unprotected LAN.
+2. Explicit capabilities for selected actions after the read boundary is proven.
+3. An outbound connector and Internet relay only after the local gateway is verified.
+
+## Current state
+
+The Pi extension starts a dedicated loopback-only Gentle Tower process, then an authenticated gateway with pairing exchange, sessions reads, and bounded read-only SSE. The default listener is loopback-only on an ephemeral port. Remote deployment remains VPN-only with explicit configuration; there is no browser UI or static proxy.
+
+Loading the extension registers:
+
+```text
+/tower-bridge status
+/tower-bridge start
+/tower-bridge stop
+/tower-bridge pair <device-id>
+/tower-bridge devices
+/tower-bridge revoke <device-id>
+```
+
+Running `/tower-bridge` without an argument is equivalent to `status`.
+
+`start` executes:
+
+```text
+gentle-shell tower --no-open --json
+```
+
+The extension accepts only the `gentle-shell.tower/v1` announcement schema, an exact `127.0.0.1` host, a matching port, and a tokenized loopback URL. User-facing status messages never include the upstream Tower token.
+
+The child process and gateway start only after the command is invoked. Concurrent starts share one attempt. Gateway creation/bind failure closes the gateway and rolls Tower back; notifications never expose internal errors. Start/status show only Tower and gateway bind addresses. `stop` closes gateway admission, aborts requests/streams and sockets, then stops Tower with `SIGTERM` and bounded `SIGKILL` fallback. Repeated stop is safe, and session shutdown awaits the same cleanup. Local pairing/device commands remain available while stopped. Stop/start preserves process-local DeviceAuth records; unloading the extension discards them.
+
+`TowerProcess.subscribeInvalidation(listener)` synchronously emits only frozen empty `{}` records when its current child/target stops, exits or fails. It isolates exceptions and returns an idempotent unsubscribe; `maxListeners` defaults to 1,000. No URL or capability is present in events. Failed spawn (`error` then `close` without `exit`) clears ownership immediately without shutdown timeout waits and permits retry. Unexpected target loss immediately cancels gateway work but leaves the listener fail-closed for reads; an explicit later start can recover fresh authenticated requests, never resume old streams.
+
+If `gentle-shell` is not available on `PATH`, set `GENTLE_SHELL_BIN` to the trusted launcher path before starting Pi.
+
+## Pi installation and removal
+
+Examples below use a trusted absolute checkout path. These are operator commands, not actions performed by the compatibility checker.
+
+Temporary, for one Pi invocation (does not register a persistent install):
+
+```bash
+pi -e /absolute/path/bridge-tower
+```
+
+Exit that Pi invocation to unload it; `/tower-bridge stop` first is an explicit rollback. Session shutdown also awaits cleanup.
+
+Persistent registration:
+
+```bash
+pi install /absolute/path/bridge-tower
+```
+
+**Persistent installation mutates Pi settings.** Start a fresh Pi session to load the registered extension. Remove the registration with:
+
+```bash
+pi remove /absolute/path/bridge-tower
+```
+
+Stop the bridge and exit any already-running Pi session as well: removal is not a command to stop an extension already loaded in another process. Keep the checkout until removal is complete. Neither install nor removal is performed by `check:installed`.
+
+## Opt-in installed Tower compatibility check
+
+Only after explicitly authorizing execution of a trusted launcher:
+
+```bash
+npm run check:installed -- --bin /absolute/path/to/gentle-shell
+# Alternatively, with no arguments:
+GENTLE_SHELL_BIN=/absolute/path/to/gentle-shell npm run check:installed
+```
+
+There is no default launcher or user-specific path. `--bin` takes precedence over the environment setting; unknown/extra arguments, relative paths, whitespace/control characters and non-normalized paths are rejected. The path must name an executable file. Use `node scripts/check-installed.mjs --bin /absolute/path/to/gentle-shell` to avoid npm's own command banner when capturing the checker's fixed output.
+
+The checker executes exactly `tower --no-open --json` through `TowerProcess`, starts a loopback/ephemeral gateway, creates one in-memory synthetic device, exchanges its credential over HTTP, reads authenticated sessions JSON and the first complete data SSE event, then revokes, closes the listener, stops/awaits Tower and removes its temporary tree. It verifies listener refusal and child exit before reporting success. No response content is displayed. Exit 0 prints only `installed-check: pass`; nonzero prints only `installed-check: fail <stage>` to stderr. Stages are fixed: `configuration`, `isolation`, `startup`, `gateway`, `pairing`, `sessions`, `events`, `cleanup`.
+
+A private OS temporary directory serves as the child's working directory and `HOME`. Separate directories hold `PI_CODING_AGENT_DIR`, `GENTLE_TOWER_HOME`, and `GENTLE_SHELL_CONFIG`. The child environment is built from scratch: those four variables, `PATH` (only the current Node executable directory, `/usr/bin`, `/bin`), `NO_UPDATE_NOTIFIER=1`, `DO_NOT_TRACK=1`, `CI=1`, `PI_OFFLINE=1`, `PI_SKIP_VERSION_CHECK=1`, and `PI_TELEMETRY=0`. It does not inherit credentials, proxy settings, Node options, or the caller's configuration. Wrapper-specific missing dependencies or ignored offline flags can make compatibility fail; this is not an OS sandbox or a network firewall. Execute only trusted launchers; isolation does not constrain malicious launcher behavior or descendants it detaches.
+
+Startup, each HTTP operation including its body, and the first SSE event have five-second deadlines. A 20-second total deadline remains active through cleanup; cancellation still allows bounded gateway shutdown (five seconds), Tower's existing 500 ms TERM + 500 ms KILL escalation, and a 500 ms closed-port check. Temporary-tree removal awaits the OS filesystem (no guarantee against a hung kernel/filesystem). SIGINT/SIGTERM take the same cleanup path. Before deciding output, the CLI keeps both handlers installed across a bounded 10 ms timer-backed signal-settlement window and the following event-loop turn, so OS signals sent immediately after temporary-root removal still force `fail cleanup`. This minimal CLI-only grace does not change API behavior. Any abort or total-deadline expiry before return reports `installed-check: fail cleanup`, including cancellation during termination or temporary-tree removal. A nonzero numeric Tower exit code also reports cleanup failure; normal exit 0 and bounded TERM→KILL signal termination remain valid cleanup outcomes. Secrets stay in memory, never child argv/env, files, or diagnostics. The checker does not install the extension or run Pi and is **not** run by `npm test`; tests substitute only temporary synthetic launchers.
+
+### Evidence levels and proof limits
+
+- **Synthetic tests:** subprocess announcement, pairing/replay, authenticated and denied reads, route restrictions, revocation, restart and cleanup. These test repository integration, not the installed Tower distribution.
+- **Opt-in installed check:** only when separately run and recorded, proves the configured launcher's announcement, isolated sessions JSON/data-SSE contract and cleanup through repository modules. A failure may be a wrapper/environment incompatibility, not a gateway vulnerability. No installed-launcher result is supplied by synthetic tests.
+- **Isolated Pi extension-loading proof:** separate permission/execution required to demonstrate actual Pi discovery/loading and lifecycle. Neither unit tests nor the checker provide this proof; installation examples are not evidence of execution.
+- **Actual VPN pilot:** separate operator acceptance required on real interfaces/devices/firewalls. Loopback success proves no VPN reachability, encryption, DNS/origin deployment, or second-device usability.
+
+None of these checks establishes full Tower UI compatibility, all event variants, production hardening, or support for static assets, actions, memory, artifacts, or an Internet relay.
+
+## Staged VPN-only rollout and rollback
+
+1. Keep the default loopback configuration while running synthetic tests. Obtain explicit permission before executing the installed check; record only pass/fixed stage, date and operator-selected version metadata, never bodies or secrets. Separately gate isolated Pi loading before a remote pilot.
+2. The operator approves a specific VPN interface IP, port, exact Host authority and exact origins (or explicitly empty list for header-auth clients). Configure them in a trusted embedding via `gatewayOptions` below; the stock command does not infer VPN configuration. Verify an encrypted VPN and firewall allowlist restricted to the chosen test devices. No wildcard bind, direct LAN exposure, router port-forwarding or public Internet listener.
+3. Use one disposable device and short, operator-controlled acceptance window. Deliver a single-use credential privately; use header-auth HTTP clients for **sessions/events only**. Verify unauthorized requests and pairing replay fail, allowed reads work, and action/static requests fail. Do not collect request/response bodies or authentication headers in logs.
+4. Revoke the device locally and verify its active SSE closes and both old-token reads fail. Explicit fresh local pairing must be required to authorize it again. Stop the bridge, verify the listener is closed and Tower has exited; session shutdown is a second rollback path. Remove persistent Pi registration if abandoning the pilot; withdraw firewall access/configuration as well.
+5. Only after the first-device gates pass, authorize a second disposable device in a separately approved, time-bounded acceptance window. Verify independent access, selective revocation, stop/shutdown and closed-port behavior from that device. End the window by revoking both devices and stopping the gateway. Any unexplained exposure or cleanup failure blocks expansion.
+
+Full UI/static assets, actions, memory, artifacts and Internet relay remain deferred; passing the pilot does not authorize any of them. See [SECURITY.md](SECURITY.md) for the boundary and rollback gates.
+
+## Local device authentication
+
+Device ids are stable operator-chosen identifiers: 1–64 ASCII letters, digits, underscores, or hyphens. `pair` creates a single-use credential and shows it once in the local editor UI for secure copying, not in notifications. It requires an interactive editor; UI delivery errors cancel that pairing. Closing the editor normally leaves the credential valid until exchange, expiry, or revocation. Do not paste credentials into chat or logs. `devices` shows only non-secret pending-pairing and session metadata; `revoke` immediately removes all pending pairings and sessions for that device. Explicit local pairing can authorize the same id again after revocation.
+
+`src/device-auth.mjs` exports `DeviceAuth`: `createPairing(deviceId)` returns a credential, `exchangePairing(credential)` returns a bearer token and session id once, and `authenticate(token)` returns non-secret session metadata or `null`. Invalid, expired, or replayed exchange returns `null`. `revokePairing(credential)`, `revokeSession(sessionId)`, and `revokeDevice(deviceId)` return whether records were removed. `getStatus()` returns non-secret snapshots. No local command exchanges a pairing or displays a bearer token; the standalone gateway performs network exchange.
+
+Defaults are five-minute pairings, eight-hour sessions, and a combined cap of 1,000 pending pairings plus sessions. Capacity exhaustion rejects new pairing without evicting existing authorization; every public operation cleans expired records. State is memory-only, so extension restart invalidates everything. `subscribeInvalidation(listener)` returns an idempotent unsubscribe function. It synchronously reports only frozen `{ sessionId }` records for individual/device session revocations, isolates listener exceptions, and retains no credentials. It is not a general event bus; expiry remains enforced by authentication housekeeping and gateway timers. Registrations are process-local and capped by `maxListeners` (default 1,000); callers must unsubscribe. Constructor options `now`, `randomBytes`, `pairingTtlMs`, `sessionTtlMs`, `maxRecords`, and `maxListeners` support deterministic testing; production uses Node crypto randomness and wall-clock time.
+
+## Read-only boundary
+
+The gateway forwards only `GET /api/sessions` and `GET /api/events`, with no query or body and exactly one `Authorization: Bearer <token>` header. `POST /bridge/pair` is a local exchange, not a Tower proxy route. Static assets, other APIs, and other methods are denied. `Last-Event-ID` is unsupported and rejected on the SSE route. Tokens in URLs or cookies never authenticate. Use a fetch/HTTP streaming client capable of setting Authorization; native browser EventSource and UI integration are out of scope. The older `authorizeTowerRequest` policy does not grant additional gateway authority. See [SECURITY.md](SECURITY.md).
+
+## Standalone VPN-only gateway core
+
+`src/gateway.mjs` exports `createGateway({ auth, getTarget, authority, origins, ...options })`, returning `{ handler, server, listen, close, invalidateTarget }`. Supply a `DeviceAuth`, a provider returning the dedicated `TowerProcess.getTarget()` announcement, the exact client-facing Host authority (including port if used), and an array of exact permitted origins. Only for loopback + ephemeral port, `authority` may be omitted: `listen()` derives the accepted authority from its own bound address, never from a request Host; before listen, admission fails closed. For non-loopback binds, authority and origins (possibly an explicitly empty array) must be configured. A missing Origin is permitted for header-auth clients; a supplied Origin must match. No forwarded header establishes trust.
+
+`listen()` defaults to `127.0.0.1` and port `0` (ephemeral) and resolves the bound address. Set `bindHost` to an explicit VPN interface IP and `allowVpnBind: true` to opt into a non-loopback listener; wildcard binds are rejected. Set `port` explicitly if needed. Only deploy over a trusted encrypted VPN with host firewall restrictions; this HTTP core neither provisions TLS nor verifies that an interface belongs to a VPN. Do not expose it directly to a LAN or the Internet. `listen()` shares one attempt and is idempotent; after full close it rejects. Await `close()` to stop admission, abort active operations and streams, destroy idle/active sockets, and await server/operation cleanup (bounded by `limits.timeoutMs`, rejecting if completion cannot be proven). Repeated/concurrent close shares cleanup. The socket registry is capped by `limits.connections`. Node's `server.close()` alone does not cancel active streams. `invalidateTarget()` cancels current work without disabling the listener. Alternatively provide `subscribeTargetInvalidation(listener)` returning an unsubscribe; the gateway releases it on close.
+
+`registerTowerBridge(pi, options)` wires one shared TowerProcess, DeviceAuth and gateway. Inject `towerOptions`, `authOptions`, `gatewayOptions`, or trusted `tower`, `auth`, `gatewayFactory` implementations for testing/embedding. Production defaults need no configuration. To deploy on a VPN, a trusted embedding must supply `gatewayOptions: { bindHost: "<VPN IP>", port: <port>, allowVpnBind: true, authority: "<exact host:port>", origins: ["<exact origin>"] }`. No gateway environment variables are added; forwarded headers are never configuration.
+
+Pair with `POST /bridge/pair`, `Content-Type: application/json`, and exactly `{ "credential": "<single-use credential>" }` (at most 1 KiB). No other fields, duplicate properties, compression, or chunked requests are accepted. On success the JSON response contains only `token`, `sessionId`, and `expiresAt`. Use that token only in the read routes' Authorization header. Responses are non-cacheable; errors are generic. Do not log either exchange body.
+
+Defaults: 2 KiB request target, 16 KiB headers, 64 header fields, 1 KiB pairing body, 1 MiB buffered upstream body, 10-second operation deadline, 64 connections/active requests, five pairing attempts per actual socket address per 60 seconds, and 1,024 tracked rate-limit addresses. A full rate table denies new addresses rather than evicting live limits. `limits` overrides these named fields: `urlBytes`, `headerBytes`, `headerCount`, `pairBytes` (cannot exceed 1,024), `responseBytes`, `timeoutMs`, `connections`, `pairAttempts`, `rateWindowMs`, `rateAddresses`, `streams` (default 16 simultaneous SSE operations), and `eventBytes` (default 64 KiB per complete event, including delimiters). Every limit must be a positive safe integer.
+
+Tests may inject `now`, `setTimeout`, `clearTimeout` (a coherent clock/scheduler trio), `serverFactory` (Node `http.createServer` signature), and async `transport(url, { method, headers, signal, maxHeaderSize })`. The transport must honor cancellation, must not follow redirects, and returns `{ statusCode, headers, body }` with an async-iterable byte body. Production uses Node HTTP directly with bounded headers, no redirects, and abort cancellation. Sessions responses are buffered and checked before release; only successful status 200 with `application/json` or an `application/*+json` media type is accepted (optional UTF-8 charset only). The body must decode as strict UTF-8 and parse as complete JSON. Capability checks cover raw text and decoded JSON keys/string values, normalizing percent-byte and Unicode escapes for at most four passes; still-decodable escapes beyond that bound are denied as ambiguous. Invalid percent signs elsewhere cannot suppress detection. All upstream response headers are discarded in favor of fixed JSON/security headers.
+
+### SSE contract
+
+The operation deadline includes asynchronous target acquisition, transport establishment, and the entire stream; it is not reset by events. Authenticate once, binding work to the non-secret session id and exact expiry. Session/device revocation, exact expiry, downstream disconnect/abort/close, upstream error/close, deadline, or gateway `close()` cancels the bound work. Unrelated sessions survive. Timers, invalidation registrations, stream slots, and per-operation listeners are released on every exit. Tower target invalidation cancels bound work synchronously, including stalled target acquisition and downstream backpressure; recovery requires fresh requests.
+
+Upstream SSE requires status 200 and `text/event-stream` (optional UTF-8 charset only). Compression, cookies, redirect, authentication, CORS, and semantic hop-by-hop headers are rejected before downstream headers. The built-in HTTP adapter consumes Node's ordinary `Connection: close/keep-alive` and `Transfer-Encoding: chunked` framing; other such fields remain forbidden. Injected transports return de-framed headers. Only a fixed upstream `Accept: text/event-stream` is sent; remote credentials/forwarding headers never pass through. Downstream headers are bridge-owned `text/event-stream`, no-store, and the same security defenses as JSON responses.
+
+Minimal grammar: fatal UTF-8; LF-only lines; complete events delimited by two LF bytes. CR/CRLF, BOM, NUL, DEL and controls other than tab/LF are rejected. Lines are comments (`: text`) or the standard `data`, `event`, `id`, `retry` fields, with optional colon and a single optional leading value space. Event names are 1–64 ASCII letters/digits/underscore/hyphen; ids are 0–128 ASCII letters/digits/underscore/dot/hyphen; retry is 1–10 decimal digits with value at most 2,147,483,647. Data/comments are event-size bounded UTF-8 text; data may be plain text or JSON. Empty/unterminated tails at EOF are not silently dispatched (any nonempty partial event is rejected). No resume state is retained.
+
+Each complete event is buffered and validated before release, never the infinite stream. Capability checks use the JSON normalization boundary for raw bytes, decoded field values, and parsed JSON strings/keys. Fixed-size normalized suffixes also check adjacent event/field fragments; the completing event is withheld on a match. A violation after headers closes the connection without an error payload or internal details. Downstream backpressure pauses upstream pulls and races drain against cancellation. The body returned by an injected streaming transport must be a cancellable async iterable of byte chunks; EventEmitter-style `error`/`close` notifications allow immediate upstream failure cancellation even while downstream is backpressured. Production uses Node's cancellable response stream.
+
+## Development
+
+```bash
+npm test
+```
+
+The package uses Node's built-in test runner and has no runtime dependency outside the Pi host.

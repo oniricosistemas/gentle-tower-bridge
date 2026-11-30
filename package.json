@@ -1,0 +1,29 @@
+{
+  "name": "gentle-tower-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Security-first remote bridge for Gentle Tower.",
+  "scripts": {
+    "test": "node --test",
+    "check": "node --test",
+    "check:installed": "node scripts/check-installed.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oniricosistemas/gentle-tower-bridge.git"
+  },
+  "homepage": "https://github.com/oniricosistemas/gentle-tower-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/oniricosistemas/gentle-tower-bridge/issues"
+  }
+}

@@ -1,0 +1,788 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Readable } from "node:stream";
+import { EventEmitter } from "node:events";
+import http from "node:http";
+import net from "node:net";
+import { DeviceAuth } from "../src/device-auth.mjs";
+import { createGateway } from "../src/gateway.mjs";
+
+const capability = "privateCapability_123456789";
+const target = { schema: "gentle-shell.tower/v1", host: "127.0.0.1", port: 45678,
+  url: `http://127.0.0.1:45678/${capability}/` };
+const authority = "bridge.vpn:8080";
+const origin = "https://bridge.vpn:8080";
+function fixture(options = {}) {
+  const auth = new DeviceAuth();
+  const calls = [];
+  const gateway = createGateway({ auth, authority, origins: [origin], getTarget: () => target,
+    transport: async (...args) => { calls.push(args); return { statusCode: 200,
+      headers: { "content-type": "application/json" }, body: Readable.from(['{"sessions":[]}']) }; }, ...options });
+  return { auth, calls, gateway };
+}
+async function invoke(gateway, options = {}) {
+  const { method = "GET", url = "/api/sessions", headers = [], body = "", address = "10.0.0.2" } = options;
+  const req = Readable.from(body ? [Buffer.from(body)] : []);
+  Object.assign(req, { method, url, rawHeaders: ["Host", authority, ...headers],
+    socket: { remoteAddress: address } });
+  let bytes = 0;
+  const res = { headers: {}, setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+    end(value = "") { this.body = String(value); bytes += Buffer.byteLength(value); this.finished = true; } };
+  await gateway.handler(req, res);
+  assert.equal(res.finished, true);
+  assert.equal(res.headers["cache-control"], "no-store");
+  assert.equal(res.headers["x-content-type-options"], "nosniff");
+  return { ...res, bytes };
+}
+function session(auth) { return auth.exchangePairing(auth.createPairing("device-secret").credential); }
+function assertDenied(res, secrets = []) {
+  assert.ok(res.statusCode >= 400);
+  assert.equal(res.body, '{"error":"Request denied"}');
+  for (const secret of [capability, target.url, "device-secret", ...secrets]) assert.ok(!res.body.includes(secret));
+}
+
+test("pairing is exact, single-use, private and returns only token/session/expiry", async () => {
+  const { auth, gateway, calls } = fixture();
+  const { credential } = auth.createPairing("device-secret");
+  const request = { method: "POST", url: "/bridge/pair", headers: ["Content-Type", "application/json"],
+    body: JSON.stringify({ credential }) };
+  const result = await invoke(gateway, request);
+  assert.equal(result.statusCode, 200);
+  const value = JSON.parse(result.body);
+  assert.deepEqual(Object.keys(value).sort(), ["expiresAt", "sessionId", "token"]);
+  assert.equal(auth.authenticate(value.token).sessionId, value.sessionId);
+  const before = auth.getStatus();
+  assertDenied(await invoke(gateway, request), [credential, value.token]);
+  assert.deepEqual(auth.getStatus(), before);
+  assert.equal(calls.length, 0);
+});
+
+test("invalid pairing shape, type, encoding and size preserve live auth", async () => {
+  for (const change of [
+    { body: "{" }, { body: "null" }, { body: "[]" }, { body: '{"credential":42}' },
+    { body: '{"credential":"bad"}' }, { body: '{"credential":"bad","extra":true}' },
+    { body: '{"credential":"bad","credential":"bad"}' },
+    { body: " ".repeat(1025) }, { headers: [] }, { headers: ["Content-Type", "text/plain"] },
+    { headers: ["Content-Type", "application/json; charset=utf-8"] },
+    { headers: ["Content-Type", "application/json", "Content-Encoding", "gzip"] },
+    { headers: ["Content-Type", "application/json", "Content-Length", "999"] },
+  ]) {
+    const { auth, gateway, calls } = fixture();
+    const { credential } = auth.createPairing("device-secret");
+    session(auth);
+    const before = auth.getStatus();
+    assertDenied(await invoke(gateway, { method: "POST", url: "/bridge/pair",
+      body: JSON.stringify({ credential }), headers: ["Content-Type", "application/json"], ...change }), [credential]);
+    assert.deepEqual(auth.getStatus(), before);
+    assert.equal(calls.length, 0);
+  }
+  for (const encode of [
+    credential => JSON.stringify({ credential, extra: true }),
+    credential => `{"credential":"${credential}","credential":"${credential}"}`,
+  ]) {
+    const { auth, gateway, calls } = fixture();
+    const { credential } = auth.createPairing("device-secret");
+    const before = auth.getStatus();
+    assertDenied(await invoke(gateway, { method: "POST", url: "/bridge/pair",
+      headers: ["Content-Type", "application/json"], body: encode(credential) }), [credential]);
+    assert.deepEqual(auth.getStatus(), before);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("one-property JSON accepts escaped string spelling and the 1 KiB boundary", async () => {
+  const { auth, gateway, calls } = fixture();
+  const { credential } = auth.createPairing("device-secret");
+  const escaped = `{"credentia\\u006c":"\\u${credential.charCodeAt(0).toString(16).padStart(4, "0")}${credential.slice(1)}"}`;
+  const body = escaped + " ".repeat(1024 - Buffer.byteLength(escaped));
+  const result = await invoke(gateway, { method: "POST", url: "/bridge/pair",
+    headers: ["Content-Type", "application/json", "Content-Length", "1024"], body });
+  assert.equal(result.statusCode, 200);
+  assert.ok(auth.authenticate(JSON.parse(result.body).token));
+  assert.equal(calls.length, 0);
+});
+
+test("pair rate limiter is bounded, expires, and uses socket not forwarding headers", async () => {
+  let now = 0;
+  const { auth, gateway } = fixture({ now: () => now,
+    limits: { pairAttempts: 1, rateAddresses: 1, rateWindowMs: 100 } });
+  const credential = auth.createPairing("device-secret").credential;
+  const request = { method: "POST", url: "/bridge/pair", headers: ["Content-Type", "application/json"],
+    body: '{"credential":"bad"}' };
+  assertDenied(await invoke(gateway, request));
+  const before = auth.getStatus();
+  const valid = { ...request, body: JSON.stringify({ credential }) };
+  assertDenied(await invoke(gateway, { ...valid, headers: [...valid.headers, "X-Forwarded-For", "10.0.0.99"] }));
+  assertDenied(await invoke(gateway, { ...valid, address: "10.0.0.3" }));
+  assert.deepEqual(auth.getStatus(), before);
+  now = 100;
+  assert.equal((await invoke(gateway, valid)).statusCode, 200);
+});
+
+test("admission rejects unsafe targets, methods, identity and framing before auth/upstream", async () => {
+  const changes = [
+    ...["POST", "PUT", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE"].map(method => ({ method })),
+    ...["/", "/assets/a.js", "/api/unknown", "/bridge/pair", "/api/sessions?", "/api/sessions?x=1",
+      "http://bridge.vpn/api/sessions", "//api/sessions", "/api/sessions#x", "/api/../api/sessions",
+      "/api/%2e%2e/sessions", "/api%2fsessions", "/api%5csessions", "/api/%252e%252e/sessions",
+      "/api/%", "/api/%zz", "/api/\\sessions", "/api/\0sessions", "/" + "a".repeat(2048),
+      "/%61pi/sessions"].map(url => ({ url })),
+    { headers: [] }, { headers: ["Authorization", "bearer TOKEN"] },
+    { headers: ["Authorization", "Bearer bad"] },
+    { headers: ["Authorization", "Bearer TOKEN", "Authorization", "Bearer TOKEN"] },
+    { headers: ["Authorization", "Bearer TOKEN", "Host", authority] },
+    { headers: ["Authorization", "Bearer TOKEN", "Origin", "https://evil.invalid"] },
+    { headers: ["Authorization", "Bearer TOKEN", "Origin", origin, "Origin", origin] },
+    { headers: ["Authorization", "Bearer TOKEN", "Content-Length", "0", "Content-Length", "0"] },
+    { headers: ["Authorization", "Bearer TOKEN", "Content-Length", "1"], body: "x" },
+    { headers: ["Authorization", "Bearer TOKEN", "Transfer-Encoding", "chunked"] },
+    { headers: ["Authorization", "Bearer TOKEN", "Content-Length", "0", "Transfer-Encoding", "chunked"] },
+    { headers: ["Authorization", "Bearer TOKEN", "Upgrade", "websocket"] },
+    { headers: ["Authorization", "Bearer TOKEN", "Connection", "upgrade"] },
+    { headers: ["Authorization", "Bearer TOKEN", "Expect", "100-continue"] },
+    { headers: ["Authorization", "Bearer TOKEN", "X-Large", "x".repeat(16384)] },
+    { body: "unframed body" },
+  ];
+  for (const change of changes) {
+    const { auth, gateway, calls } = fixture();
+    const { token } = session(auth);
+    auth.createPairing("pending");
+    const before = auth.getStatus();
+    const headers = (change.headers ?? ["Authorization", "Bearer TOKEN"]).map(s => s.replaceAll("TOKEN", token));
+    const res = await invoke(gateway, { ...change, headers });
+    assertDenied(res, [token]);
+    assert.equal(calls.length, 0, JSON.stringify(change));
+    assert.deepEqual(auth.getStatus(), before);
+  }
+  for (const host of [undefined, "evil.invalid", "BRIDGE.vpn:8080", "bridge.vpn:8080, evil.invalid"]) {
+    const { gateway, calls } = fixture();
+    const req = Readable.from([]);
+    Object.assign(req, { method: "GET", url: "/api/sessions", rawHeaders: host ? ["Host", host] : [], socket: {} });
+    const res = { setHeader() {}, end(body) { this.body = body; } };
+    await gateway.handler(req, res);
+    assertDenied(res);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("sessions uses exact private capability destination and request/response allowlists", async () => {
+  let call;
+  const { auth, gateway } = fixture({ transport: async (...args) => {
+    call = args;
+    return { statusCode: 200, headers: { "content-type": "application/json", "set-cookie": "secret=x",
+      location: "/other", "www-authenticate": "Basic", "access-control-allow-origin": "*",
+      connection: "keep-alive", "x-internal": "secret" }, body: Readable.from(['{"sessions":[]}']) };
+  } });
+  const { token } = session(auth);
+  const res = await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`, "Accept", "application/json",
+    "Origin", origin, "Cookie", "secret=x", "Referer", "https://private", "Forwarded", "host=evil",
+    "X-Forwarded-For", "10.2.3.4", "Connection", "keep-alive"] });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, '{"sessions":[]}');
+  assert.equal(call[0].href, `${target.url}api/sessions`);
+  assert.deepEqual(call[1].headers, { accept: "application/json" });
+  assert.equal(call[1].method, "GET");
+  for (const key of ["set-cookie", "location", "www-authenticate", "access-control-allow-origin", "x-internal"])
+    assert.equal(res.headers[key], undefined);
+  assert.equal(res.headers.connection, "close"); // bridge-owned, never upstream keep-alive
+});
+
+test("proxy buffers and rejects redirects, oversized bodies, failures and capability leaks", async () => {
+  for (const upstream of [
+    () => ({ statusCode: 302, headers: { location: target.url }, body: Readable.from(["redirect"]) }),
+    () => ({ statusCode: 200, headers: { "content-type": "application/json" }, body: Readable.from(["x".repeat(65)]) }),
+    () => { throw new Error(`internal ${target.url}`); },
+    () => ({ statusCode: 200, headers: { "content-type": "application/json", "x-hidden": target.url }, body: Readable.from(['"safe"']) }),
+    () => ({ statusCode: 200, headers: { "content-type": "application/json" }, body: Readable.from(['"prefix', capability.slice(0, 10), capability.slice(10), '"']) }),
+    () => ({ statusCode: 200, headers: { "content-type": "application/json" }, body: Readable.from([JSON.stringify(target.url)]) }),
+    () => ({ statusCode: 500, headers: {}, body: Readable.from(["internal"]) }),
+    () => ({ statusCode: 200, headers: { "content-type": "application/json", "content-encoding": "gzip" }, body: Readable.from(["compressed"]) }),
+    () => ({ statusCode: 200, headers: { "content-type": "application/json" }, body: (async function* () { yield "partial"; throw Error(target.url); })() }),
+  ]) {
+    const { auth, gateway } = fixture({ transport: async () => upstream(), limits: { responseBytes: 64 } });
+    const { token } = session(auth);
+    const before = auth.getStatus();
+    const res = await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] });
+    assertDenied(res, [token]);
+    assert.equal(res.bytes, Buffer.byteLength('{"error":"Request denied"}'));
+    assert.deepEqual(auth.getStatus(), before);
+  }
+});
+
+const percentEncode = text => [...text].map(char => `%${char.charCodeAt(0).toString(16)}`).join("");
+const unicodeEncode = text => [...text].map(char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+const jsonHeaders = { "content-type": "application/json" };
+for (const [name, headers, body] of [
+  ["invalid JSON", jsonHeaders, "not JSON"],
+  ["truncated JSON", jsonHeaders, '{"sessions":['],
+  ["JSON with HTML media type", { "content-type": "text/html" }, '{"sessions":[]}'],
+  ["missing media type", {}, '{"sessions":[]}'],
+  ["invalid UTF-8", jsonHeaders, Buffer.concat([Buffer.from('{"value":"'), Buffer.from([0xc3, 0x28]), Buffer.from('"}')])],
+  ["percent capability with unrelated invalid percent", jsonHeaders, JSON.stringify({ value: percentEncode(capability), note: "100%" })],
+  ["malformed JSON with unicode capability", jsonHeaders, `{"value":"${unicodeEncode(capability)}",`],
+  ["unicode-decoded JSON key", jsonHeaders, `{"${unicodeEncode(capability)}":true}`],
+  ["mixed nested encoding in JSON value", jsonHeaders, JSON.stringify({ nested: [{ value: percentEncode(percentEncode(capability.slice(0, 8))) + capability.slice(8) }], note: "100%" })],
+  ["percent-encoded JSON key", jsonHeaders, JSON.stringify({ [percentEncode(capability)]: true, note: "100%" })],
+  ["unicode capability in overwritten property", jsonHeaders, `{"value":"${unicodeEncode(capability)}","value":"safe"}`],
+  ["encoding beyond normalization bound", jsonHeaders, JSON.stringify({ value: "%252525252541" })],
+  ["ambiguous media type", { "content-type": "application/json, text/html" }, '{"sessions":[]}'],
+  ["non-UTF-8 charset", { "content-type": "application/json; charset=iso-8859-1" }, '{"sessions":[]}'],
+]) {
+  test(`response validation denies ${name} before releasing bytes`, async () => {
+    let upstreamCalls = 0;
+    const { auth, gateway } = fixture({ transport: async () => {
+      upstreamCalls++;
+      return { statusCode: 200, headers, body: Readable.from([body]) };
+    } });
+    const { token } = session(auth);
+    auth.createPairing("pending");
+    const before = auth.getStatus();
+    const res = await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] });
+    assert.equal(res.statusCode, 400);
+    assertDenied(res, [token]);
+    assert.equal(res.bytes, Buffer.byteLength('{"error":"Request denied"}'));
+    assert.equal(upstreamCalls, 1);
+    assert.deepEqual(auth.getStatus(), before);
+  });
+}
+
+test("validated UTF-8 JSON media types preserve exact response bytes", async () => {
+  const body = '{"sessions":[],"note":"100% café","encoded":"%41"}';
+  for (const type of ["application/json", 'Application/JSON; charset="UTF-8"', "application/vnd.tower+json"]) {
+    const { auth, gateway } = fixture({ transport: async () => ({ statusCode: 200,
+      headers: { "content-type": type }, body: Readable.from([Buffer.from(body)]) }) });
+    const { token } = session(auth);
+    const before = auth.getStatus();
+    const res = await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body, body);
+    assert.equal(res.bytes, Buffer.byteLength(body));
+    assert.deepEqual(auth.getStatus(), before);
+  }
+});
+
+test("invalid Tower targets never reach transport", async () => {
+  for (const change of [{ host: "evil.invalid" }, { url: `http://evil.invalid/${capability}/` },
+    { url: `${target.url}?x=1` }, { port: 1 }, { url: "http://127.0.0.1:45678/no/" }]) {
+    const { auth, gateway, calls } = fixture({ getTarget: () => ({ ...target, ...change }) });
+    const { token } = session(auth);
+    assertDenied(await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] }));
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("valid GET framing and absent Origin remain usable; unproven Accept is dropped", async () => {
+  const { auth, gateway, calls } = fixture();
+  const { token } = session(auth);
+  const before = auth.getStatus();
+  const res = await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`,
+    "Content-Length", "0", "Accept", "text/html"] });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, '{"sessions":[]}');
+  assert.deepEqual(calls[0][1].headers, {});
+  assert.deepEqual(auth.getStatus(), before);
+});
+
+test("revoked and expired bearer tokens make no upstream calls", async () => {
+  let now = 0;
+  const auth = new DeviceAuth({ now: () => now, sessionTtlMs: 10 });
+  const { gateway, calls } = fixture({ auth });
+  const revoked = session(auth);
+  auth.revokeSession(revoked.sessionId);
+  const expired = session(auth);
+  now = 10;
+  for (const { token } of [revoked, expired])
+    assertDenied(await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] }), [token]);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(auth.getStatus(), { pairings: [], sessions: [] });
+});
+
+test("upstream establishment and body deadlines fail generically", async () => {
+  const { auth, gateway } = fixture({ limits: { timeoutMs: 20 }, transport: () => new Promise(() => {}) });
+  const { token } = session(auth);
+  assertDenied(await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] }), [token]);
+  const slow = fixture({ limits: { timeoutMs: 20 }, transport: async () => ({ statusCode: 200, headers: { "content-type": "application/json" },
+    body: { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) } }) });
+  const slowSession = session(slow.auth);
+  assertDenied(await invoke(slow.gateway, { headers: ["Authorization", `Bearer ${slowSession.token}`] }));
+});
+
+test("listen rejects wildcard and implicit VPN binding", async () => {
+  for (const options of [{ bindHost: "0.0.0.0", allowVpnBind: true }, { bindHost: "::", allowVpnBind: true },
+    { bindHost: "0:0:0:0:0:0:0:0", allowVpnBind: true }, { bindHost: "::ffff:0.0.0.0", allowVpnBind: true },
+    { bindHost: "10.0.0.1" }, { authority: undefined, bindHost: "10.0.0.1", allowVpnBind: true }, { authority: "evil/path" }, { origins: ["*"] },
+    { limits: { pairBytes: 1025 } }, { limits: { responseBytes: 0 } },
+    { limits: { streams: 0 } }, { limits: { eventBytes: -1 } },
+    { limits: { eventBytes: 1.5 } }, { setTimeout: 42 }, { clearTimeout: 42 }]) {
+    assert.throws(() => fixture(options), /Invalid gateway configuration/);
+  }
+});
+
+function request(port, method, path, headers = {}, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: "127.0.0.1", port, method, path,
+      headers: { host: authority, ...headers } }, res => {
+      let text = "";
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => resolve({ statusCode: res.statusCode, headers: res.headers, body: text }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+test("real loopback port zero: pair then authenticated sessions with built-in transport", async t => {
+  let upstreamCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    upstreamCalls++;
+    assert.equal(req.url, `/${capability}/api/sessions`);
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers.cookie, undefined);
+    res.setHeader("Content-Type", "application/json");
+    res.end('{"sessions":[]}');
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  const port = upstream.address().port;
+  const auth = new DeviceAuth();
+  const gateway = createGateway({ auth, authority, origins: [origin],
+    getTarget: () => ({ ...target, port, url: `http://127.0.0.1:${port}/${capability}/` }) });
+  await gateway.listen();
+  t.after(() => new Promise(resolve => gateway.server.close(resolve)));
+  assert.equal(gateway.server.address().address, "127.0.0.1");
+  const gatewayPort = gateway.server.address().port;
+  const { credential } = auth.createPairing("integration-device");
+  const paired = await request(gatewayPort, "POST", "/bridge/pair", { "content-type": "application/json" }, JSON.stringify({ credential }));
+  assert.equal(paired.statusCode, 200);
+  const { token } = JSON.parse(paired.body);
+  const sessions = await request(gatewayPort, "GET", "/api/sessions", { authorization: `Bearer ${token}` });
+  assert.equal(sessions.statusCode, 200);
+  assert.equal(sessions.body, '{"sessions":[]}');
+  assert.equal(upstreamCalls, 1);
+  assertDenied(await request(gatewayPort, "GET", "/api/events?bad", { authorization: `Bearer ${token}` }));
+  assert.equal(upstreamCalls, 1);
+});
+
+// Manual scheduler and push source: no sleeps, no worktree scratch.
+function clock() {
+  let time = 1000, serial = 0;
+  const timers = new Map();
+  return { now: () => time, timers,
+    setTimeout(fn, delay) { const id = ++serial; timers.set(id, { at: time + delay, fn }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    advance(ms) { time += ms; for (const [id, timer] of [...timers]) if (timer.at <= time) {
+      timers.delete(id); timer.fn();
+    } },
+  };
+}
+async function flush() { await new Promise(resolve => setImmediate(resolve)); }
+function source() {
+  const queue = []; let pending; let ended = false; let error;
+  return Object.assign(new EventEmitter(), { reads: 0, destroyed: false,
+    push(value) { if (pending) { const p = pending; pending = null; p.resolve({ value, done: false }); }
+      else queue.push(value); },
+    end(cause) { ended = true; error = cause; if (pending) { const p = pending; pending = null;
+      if (error) p.reject(error); else p.resolve({ done: true }); } },
+    destroy() { this.destroyed = true; this.end(); },
+    [Symbol.asyncIterator]() { return this; },
+    next() { this.reads++; if (queue.length) return Promise.resolve({ value: queue.shift(), done: false });
+      if (ended) return error ? Promise.reject(error) : Promise.resolve({ done: true });
+      return new Promise((resolve, reject) => { pending = { resolve, reject }; }); },
+  });
+}
+function streaming(options = {}) {
+  const scheduler = clock();
+  const auth = new DeviceAuth({ now: scheduler.now, sessionTtlMs: 500 });
+  const body = source();
+  let listeners = 0;
+  const subscribe = auth.subscribeInvalidation?.bind(auth);
+  if (subscribe) auth.subscribeInvalidation = fn => { listeners++; const stop = subscribe(fn);
+    return () => { listeners--; stop(); }; };
+  const { gateway, calls } = fixture({ auth, ...scheduler, limits: { timeoutMs: 1000, streams: 2 },
+    transport: async () => ({ statusCode: 200, headers: { "content-type": "text/event-stream" }, body }), ...options });
+  function start(issued = session(auth), extra = {}) {
+    const req = Readable.from([]);
+    Object.assign(req, { method: "GET", url: "/api/events", rawHeaders: ["Host", authority,
+      "Authorization", `Bearer ${issued.token}`], socket: { remoteAddress: "10.0.0.2" }, ...extra });
+    const res = new EventEmitter();
+    Object.assign(res, { headers: {}, chunks: [], headersSent: false, blocked: false,
+      setHeader(key, value) { this.headers[key.toLowerCase()] = value; },
+      flushHeaders() { this.headersSent = true; },
+      write(value) { this.headersSent = true; this.chunks.push(String(value)); return !this.blocked; },
+      end(value = "") { if (value) this.chunks.push(String(value)); this.finished = true; },
+      destroy() { this.destroyed = true; this.emit("close"); },
+    });
+    return { req, res, issued, done: gateway.handler(req, res) };
+  }
+  return { scheduler, auth, body, gateway, calls, start, listeners: () => listeners };
+}
+function clean(h, work) {
+  assert.equal(h.scheduler.timers.size, 0);
+  assert.equal(h.listeners(), 0);
+  assert.equal(work.res.listenerCount("close"), 0);
+  assert.equal(work.res.listenerCount("drain"), 0);
+  assert.equal(work.req.listenerCount("aborted"), 0);
+}
+
+test("target acquisition deadline releases capacity and never starts late transport", async () => {
+  const scheduler = clock(); let stalled = true; let resolveTarget;
+  const { gateway, auth, calls } = fixture({ ...scheduler, limits: { timeoutMs: 10, connections: 1 },
+    getTarget: () => stalled ? new Promise(resolve => { resolveTarget = resolve; }) : target });
+  const issued = session(auth);
+  const pending = invoke(gateway, { headers: ["Authorization", `Bearer ${issued.token}`] });
+  await flush(); scheduler.advance(10); await flush();
+  // Assert settlement before awaiting: the baseline cannot hang this test.
+  let settled = false; pending.then(() => { settled = true; }); await flush();
+  assert.equal(settled, true);
+  assertDenied(await pending);
+  stalled = false;
+  assert.equal((await invoke(gateway, { headers: ["Authorization", `Bearer ${issued.token}`] })).statusCode, 200);
+  resolveTarget(target); await flush();
+  assert.equal(calls.length, 1);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+test("SSE authenticated incremental success preserves events and security headers", async () => {
+  const h = streaming(); const work = h.start(); await flush();
+  h.body.push(Buffer.from('event: update\ndata: {"ok":')); await flush();
+  assert.deepEqual(work.res.chunks, []);
+  h.body.push(Buffer.from('true}\nid: 1\nretry: 100\n: comment\n\n')); await flush();
+  h.body.end(); await work.done;
+  assert.equal(work.res.statusCode, 200);
+  assert.equal(work.res.chunks.join(""), 'event: update\ndata: {"ok":true}\nid: 1\nretry: 100\n: comment\n\n');
+  assert.equal(work.res.headers["content-type"], "text/event-stream");
+  assert.equal(work.res.headers["cache-control"], "no-store");
+  assert.equal(h.body.destroyed, true); clean(h, work);
+});
+
+for (const cause of ["expiry", "session", "device", "disconnect", "abort", "deadline", "error", "eof", "gateway-close"]) {
+  test(`SSE cancellation cleans everything: ${cause}`, async () => {
+    const h = streaming(); const work = h.start(); await flush();
+    assert.equal(work.res.statusCode, 200);
+    if (cause === "expiry") { h.scheduler.advance(499); await flush(); assert.equal(work.res.destroyed, undefined); h.scheduler.advance(1); }
+    if (cause === "session") h.auth.revokeSession(work.issued.sessionId);
+    if (cause === "device") h.auth.revokeDevice(work.issued.deviceId);
+    if (cause === "disconnect") work.res.emit("close");
+    if (cause === "abort") work.req.emit("aborted");
+    if (cause === "deadline") h.scheduler.advance(1000);
+    if (cause === "error") h.body.end(Error("private internal"));
+    if (cause === "eof") h.body.end();
+    if (cause === "gateway-close") h.gateway.close();
+    await work.done;
+    assert.deepEqual(work.res.chunks, []); assert.equal(h.body.destroyed, true); clean(h, work);
+  });
+}
+
+test("revocation is session-specific and buffered sessions cancel too", async () => {
+  const bodies = [source(), source()]; let count = 0;
+  const h = streaming({ transport: async () => ({ statusCode: 200,
+    headers: { "content-type": "text/event-stream" }, body: bodies[count++] }) });
+  const one = h.start(); const two = h.start(h.auth.exchangePairing(h.auth.createPairing("other").credential));
+  await flush(); h.auth.revokeSession(one.issued.sessionId); await one.done;
+  assert.equal(two.res.destroyed, undefined);
+  bodies[1].push(Buffer.from("data: alive\n\n")); bodies[1].end(); await two.done;
+  assert.equal(two.res.chunks.join(""), "data: alive\n\n"); clean(h, two);
+  const buffered = streaming({ transport: async () => ({ statusCode: 200,
+    headers: jsonHeaders, body: source() }) });
+  const work = buffered.start(undefined, { url: "/api/sessions" }); await flush();
+  buffered.auth.revokeDevice(work.issued.deviceId); await work.done;
+  assert.equal(work.res.statusCode, 400); clean(buffered, work);
+});
+
+test("SSE backpressure stops reads, drain resumes, cancellation removes drain listener", async () => {
+  const h = streaming(); const work = h.start(); work.res.blocked = true; await flush();
+  h.body.push(Buffer.from("data: one\n\n")); await flush();
+  assert.equal(h.body.reads, 1);
+  assert.equal(work.res.listenerCount("drain"), 1);
+  work.res.blocked = false; work.res.emit("drain"); await flush();
+  assert.equal(h.body.reads, 2);
+  work.res.blocked = true; h.body.push(Buffer.from("data: two\n\n")); await flush();
+  h.auth.revokeSession(work.issued.sessionId); await work.done; clean(h, work);
+});
+
+for (const [name, chunks] of [
+  ["UTF-8", [Buffer.from([0xc3, 0x28])]], ["NUL", ["data: a\0b\n\n"]],
+  ["unknown field", ["oops: x\n\n"]], ["CR", ["data: a\r\n\r\n"]],
+  ["retry", ["retry: -1\n\n"]], ["event", ["event: bad name\n\n"]],
+  ["unterminated", ["data: partial"]], ["event size", ["data: " + "x".repeat(128) + "\n\n"]],
+  ["chunk capability", ["data: " + capability.slice(0, 10), capability.slice(10) + "\n\n"]],
+  ["encoded", ["data: " + percentEncode(capability) + "\n\n"]],
+  ["JSON escape", ['data: {"value":"' + unicodeEncode(capability) + '"}\n\n']],
+  ["event split", ["data: " + capability.slice(0, 10) + "\n\n", "data: " + capability.slice(10) + "\n\n"]],
+  ["JSON event split", ['data: {"value":"' + capability.slice(0, 10) + '"}\n\n',
+    'data: {"value":"' + capability.slice(10) + '"}\n\n']],
+]) test(`SSE fails closed without releasing violating event: ${name}`, async () => {
+  const h = streaming({ limits: { eventBytes: name === "event size" ? 128 : 4096 } });
+  const work = h.start(); await flush();
+  for (const chunk of chunks) { h.body.push(Buffer.from(chunk)); await flush(); }
+  h.body.end(); await work.done;
+  assert.equal(work.res.destroyed, true);
+  assert.equal(work.res.chunks.length, name.includes("event split") ? 1 : 0);
+  assert.ok(!work.res.chunks.join("").includes(capability)); clean(h, work);
+});
+
+for (const [name, json] of [
+  ["array", '["privateCap","ability_123456789"]'],
+  ["object", '{"a":"privateCap","b":"ability_123456789"}'],
+  ["nested values", '["privateCap",{"outer":["ability_123456789"]}]'],
+  ["nested keys", '{"privateCap":{"ability_123456789":null},"safe":null}'],
+]) test(`SSE semantic capability fragments follow JSON order: ${name}`, async () => {
+  const h = streaming(); const work = h.start(); await flush();
+  const before = h.auth.getStatus();
+  h.body.push(Buffer.from(`data: ${json}\n\n`)); h.body.end(); await work.done;
+  assert.equal(work.res.statusCode, 200);
+  assert.equal(work.res.destroyed, true);
+  assert.deepEqual(work.res.chunks, []);
+  assert.equal(h.body.destroyed, true);
+  assert.deepEqual(h.auth.getStatus(), before);
+  clean(h, work);
+  for (const event of ["error", "close", "end"]) assert.equal(h.body.listenerCount(event), 0);
+});
+
+test("SSE safe JSON ordering preserves exact bytes", async () => {
+  for (const json of ['["ability_123456789","privateCap"]',
+    '{"a":"ability_123456789","b":"privateCap"}',
+    '[{"outer":["ability_123456789"]},"privateCap"]',
+    '{"ability_123456789":{"privateCap":null},"safe":null}']) {
+    const h = streaming(); const work = h.start(); await flush();
+    const event = `data: ${json}\n\n`;
+    h.body.push(Buffer.from(event)); h.body.end(); await work.done;
+    assert.equal(work.res.statusCode, 200);
+    assert.equal(work.res.destroyed, undefined);
+    assert.equal(work.res.chunks.join(""), event);
+    assert.equal(work.res.finished, true);
+    assert.equal(h.body.destroyed, true); clean(h, work);
+  }
+});
+
+for (const headers of [{}, { "content-type": "text/event-stream; charset=latin1" },
+  { "content-type": "text/event-stream", "content-encoding": "identity" },
+  ...["set-cookie", "cookie", "location", "www-authenticate", "authentication-info", "access-control-allow-origin", "connection", "transfer-encoding"]
+    .map(key => ({ "content-type": "text/event-stream", [key]: "unsafe" }))]) {
+  test(`SSE validates upstream headers before release ${JSON.stringify(headers)}`, async () => {
+    const h = streaming({ transport: async () => ({ statusCode: 200, headers, body: Readable.from([]) }) });
+    const work = h.start(); await work.done;
+    assert.equal(work.res.statusCode, 400); assert.equal(work.res.headersSent, false); clean(h, work);
+  });
+}
+
+for (const event of ["error", "close"]) test(`upstream ${event} cancels during downstream backpressure`, async () => {
+  const h = streaming(); const work = h.start(); work.res.blocked = true; await flush();
+  h.body.push(Buffer.from("data: first\n\n")); await flush();
+  h.body.emit(event, Error("internal")); await flush();
+  let settled = false; work.done.then(() => { settled = true; }); await flush();
+  assert.equal(settled, true); await work.done; clean(h, work);
+  assert.equal(h.body.listenerCount("error"), 0); assert.equal(h.body.listenerCount("close"), 0);
+  assert.equal(h.body.listenerCount("end"), 0);
+});
+
+for (const outcome of ["drain", "deadline", "revocation"]) test(`normal EOF under backpressure waits for ${outcome}`, async () => {
+  const h = streaming({ limits: { timeoutMs: 100 } });
+  const work = h.start(); work.res.blocked = true; await flush();
+  const event = "data: final\n\n";
+  h.body.push(Buffer.from(event)); await flush();
+  assert.equal(work.res.listenerCount("drain"), 1);
+  h.body.end(); h.body.readableEnded = true; h.body.emit("end"); h.body.emit("close");
+  let settled = false; work.done.then(() => { settled = true; }); await flush();
+  assert.equal(settled, false);
+  assert.equal(work.res.destroyed, undefined);
+  assert.equal(work.res.finished, undefined);
+  if (outcome === "drain") { work.res.blocked = false; work.res.emit("drain"); }
+  if (outcome === "deadline") h.scheduler.advance(100);
+  if (outcome === "revocation") h.auth.revokeSession(work.issued.sessionId);
+  await work.done;
+  assert.equal(work.res.chunks.join(""), event);
+  assert.equal(work.res.destroyed, outcome === "drain" ? undefined : true);
+  assert.equal(work.res.finished, outcome === "drain" ? true : undefined);
+  assert.equal(h.body.destroyed, true); clean(h, work);
+  for (const name of ["error", "close", "end"]) assert.equal(h.body.listenerCount(name), 0);
+});
+
+test("SSE route retains admission boundary and bounded active streams", async () => {
+  const h = streaming({ limits: { streams: 1 } });
+  for (const extra of [{ url: "/api/events?token=x" }, { method: "POST" },
+    { rawHeaders: ["Host", authority, "Cookie", "token=secret"] },
+    { rawHeaders: ["Host", authority, "Authorization", `Bearer ${session(h.auth).token}`, "Last-Event-ID", "1"] }]) {
+    const work = h.start(undefined, extra); await work.done; assert.equal(work.res.statusCode, 400);
+  }
+  const one = h.start(); await flush(); const two = h.start(); await two.done;
+  assert.equal(two.res.statusCode, 400); h.body.end(); await one.done; clean(h, one);
+});
+
+test("SSE exact event byte boundary accepts split UTF-8 and multiple events in a chunk", async () => {
+  const event = "data: café\n\n";
+  const bytes = Buffer.from(event);
+  const h = streaming({ limits: { eventBytes: bytes.length } });
+  const work = h.start(); await flush();
+  const split = bytes.indexOf(0xc3) + 1;
+  h.body.push(bytes.subarray(0, split)); await flush(); assert.deepEqual(work.res.chunks, []);
+  h.body.push(Buffer.concat([bytes.subarray(split), bytes])); h.body.end(); await work.done;
+  assert.equal(work.res.chunks.join(""), event + event); clean(h, work);
+});
+
+test("all SSE exits release active and stream slots for later requests", async () => {
+  for (const reason of ["eof", "revocation", "error", "deadline", "invalid", "disconnect"]) {
+    let current;
+    const h = streaming({ limits: { streams: 1, connections: 1, timeoutMs: 100 },
+      transport: async () => ({ statusCode: 200, headers: { "content-type": "text/event-stream" }, body: current }) });
+    current = source(); const one = h.start(); await flush();
+    if (reason === "eof") current.end();
+    if (reason === "revocation") h.auth.revokeSession(one.issued.sessionId);
+    if (reason === "error") current.end(Error("internal"));
+    if (reason === "deadline") h.scheduler.advance(100);
+    if (reason === "invalid") current.push(Buffer.from("bad: field\n\n"));
+    if (reason === "disconnect") one.res.emit("close");
+    await one.done; clean(h, one);
+    current = source(); const two = h.start(); await flush();
+    assert.equal(two.res.statusCode, 200, reason);
+    current.push(Buffer.from("data: next\n\n")); current.end(); await two.done;
+    assert.equal(two.res.chunks.join(""), "data: next\n\n"); clean(h, two);
+  }
+});
+
+test("real loopback SSE on port zero with Authorization client and built-in transport", async t => {
+  const upstream = http.createServer((req, res) => {
+    assert.equal(req.url, `/${capability}/api/events`);
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers.cookie, undefined);
+    res.setHeader("Content-Type", "text/event-stream");
+    res.write("data: hello\n\n"); res.end("data: bye\n\n");
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  const port = upstream.address().port;
+  const { auth, gateway } = fixture({ transport: undefined,
+    getTarget: () => ({ ...target, port, url: `http://127.0.0.1:${port}/${capability}/` }) });
+  await gateway.listen(); t.after(() => new Promise(resolve => gateway.server.close(resolve)));
+  const result = await request(gateway.server.address().port, "GET", "/api/events", {
+    authorization: `Bearer ${session(auth).token}`, cookie: "never-forward=x" });
+  assert.equal(result.statusCode, 200); assert.equal(result.body, "data: hello\n\ndata: bye\n\n");
+  assert.equal(result.headers["content-type"], "text/event-stream");
+});
+
+function rawRequest(port, raw) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    let response = "";
+    socket.setTimeout(2000, () => socket.destroy(new Error("test socket timeout")));
+    socket.on("connect", () => socket.write(raw));
+    socket.on("data", chunk => { response += chunk; });
+    socket.on("end", () => resolve(response));
+    socket.on("error", reject);
+  });
+}
+
+test("real HTTP parser rejects ambiguity, upgrades and oversized headers without upstream calls", async t => {
+  const { auth, gateway, calls } = fixture();
+  const { token } = session(auth);
+  const before = auth.getStatus();
+  await gateway.listen();
+  t.after(() => new Promise(resolve => gateway.server.close(resolve)));
+  const port = gateway.server.address().port;
+  const start = `GET /api/sessions HTTP/1.1\r\nHost: ${authority}\r\nAuthorization: Bearer ${token}\r\n`;
+  for (const raw of [
+    `${start}Authorization: Bearer ${token}\r\n\r\n`,
+    `${start}Content-Length: 0\r\nContent-Length: 0\r\n\r\n`,
+    `${start}Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n`,
+    `${start}Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+    `${start}Expect: 100-continue\r\n\r\n`,
+    `${start}X-Large: ${"x".repeat(16384)}\r\n\r\n`,
+    `${start}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n`,
+  ]) {
+    const response = await rawRequest(port, raw);
+    assert.match(response, /^HTTP\/1\.1 400 /);
+    assert.equal(response.split("\r\n\r\n")[1], '{"error":"Request denied"}');
+    assert.ok(!response.includes(token));
+    assert.ok(!response.includes(capability));
+    assert.equal(calls.length, 0);
+    assert.deepEqual(auth.getStatus(), before);
+  }
+});
+
+test("target invalidation cancels work without disabling listener and permits fresh recovery", async () => {
+  let current = target, signal, notify, recover = false;
+  const { auth, gateway } = fixture({ getTarget: () => current,
+    subscribeTargetInvalidation: listener => { notify = listener; return () => { notify = undefined; }; },
+    transport: async (_url, options) => {
+      signal = options.signal;
+      if (recover) return { statusCode: 200, headers: { "content-type": "application/json" }, body: Readable.from(["[]"]) };
+      return new Promise(() => {});
+    } });
+  const { token } = session(auth);
+  const work = invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] });
+  while (!signal) await new Promise(resolve => setImmediate(resolve));
+  current = undefined;
+  notify();
+  assert.equal(signal.aborted, true);
+  assertDenied(await work);
+  assertDenied(await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] }));
+  current = { ...target, url: target.url.replace(capability, "replacementCapability123456789") };
+  recover = true;
+  assert.equal((await invoke(gateway, { headers: ["Authorization", `Bearer ${token}`] })).statusCode, 200);
+  await gateway.close();
+  assert.equal(notify, undefined);
+});
+
+test("loopback auto-authority and concurrent listen/close are self-bound and bounded", async () => {
+  const { gateway, auth } = fixture({ authority: undefined, origins: [] });
+  const [a, b] = await Promise.all([gateway.listen(), gateway.listen()]);
+  assert.deepEqual(a, b);
+  const { token } = session(auth);
+  const fetchRoute = host => new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port: a.port, path: "/api/sessions",
+      headers: { host, authorization: `Bearer ${token}` } }, res => {
+      res.resume(); res.on("end", () => resolve(res.statusCode));
+    }).on("error", reject);
+  });
+  assert.equal(await fetchRoute(`127.0.0.1:${a.port}`), 200);
+  assert.equal(await fetchRoute("attacker.invalid"), 400);
+  const socket = net.connect(a.port, "127.0.0.1");
+  await new Promise(resolve => socket.once("connect", resolve));
+  const ended = new Promise(resolve => socket.once("close", resolve));
+  await Promise.all([gateway.close(), gateway.close(), ended]);
+  await assert.rejects(gateway.listen(), /closed/i);
+});
+
+for (const blocked of [false, true]) test(`target invalidation aborts SSE including backpressure: ${blocked}`, async () => {
+  let invalidate;
+  const h = streaming({ subscribeTargetInvalidation: listener => { invalidate = listener; return () => {}; } });
+  const work = h.start(); work.res.blocked = blocked; await flush();
+  h.body.push(Buffer.from("data: ready\n\n")); await flush();
+  invalidate();
+  await work.done;
+  assert.equal(work.res.destroyed, true);
+  assert.equal(h.body.destroyed, true);
+  clean(h, work);
+  await h.gateway.close();
+});
+
+test("close racing listen never reopens admission and closes idle sockets", async () => {
+  const { gateway } = fixture({ authority: undefined });
+  const listening = gateway.listen();
+  const closing = gateway.close();
+  await Promise.all([listening, closing, gateway.close()]);
+  assert.equal(gateway.server.listening, false);
+  assertDenied(await invoke(gateway));
+});
+
+test("close completion is bounded even when an injected server never acknowledges close", async () => {
+  const server = Object.assign(new EventEmitter(), { close() {}, closeAllConnections() {}, closeIdleConnections() {} });
+  const { gateway } = fixture({ limits: { timeoutMs: 20 }, serverFactory: () => server });
+  const closing = gateway.close();
+  assert.equal(gateway.close(), closing);
+  await assert.rejects(closing, /^Error: Gateway close timeout$/);
+  assertDenied(await invoke(gateway));
+});
+
+test("socket ownership cannot exceed connection bound and full close destroys owned sockets", async () => {
+  const server = Object.assign(new EventEmitter(), { close(callback) { callback(); } });
+  const { gateway } = fixture({ limits: { connections: 1 }, serverFactory: () => server });
+  const socket = () => Object.assign(new EventEmitter(), {
+    destroyed: false, destroy() { this.destroyed = true; this.emit("close"); },
+  });
+  const first = socket(), extra = socket();
+  server.emit("connection", first); server.emit("connection", extra);
+  assert.equal(first.destroyed, false); assert.equal(extra.destroyed, true);
+  await gateway.close();
+  assert.equal(first.destroyed, true);
+  const late = socket(); server.emit("connection", late); assert.equal(late.destroyed, true);
+});
