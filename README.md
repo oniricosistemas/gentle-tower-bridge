@@ -81,7 +81,7 @@ The default listener remains on loopback and an ephemeral port. Prefer the expli
 - [Experimental insecure LAN HTTP](#experimental-insecure-lan-http) — exact opt-in, risks, and configuration.
 - [Local device authentication](#local-device-authentication) — pairing, sessions, expiry, and revocation.
 - [Read-only boundary](#read-only-boundary) — the exact admitted HTTP surface.
-- [Gateway core](#standalone-vpn-only-gateway-core) — embedding and deployment configuration.
+- [Gateway core](#standalone-gateway-core) — embedding and deployment configuration.
 - [SSE contract](#sse-contract) — bounded streaming and cancellation behavior.
 - [Security policy](SECURITY.md) — threat boundary, rollout gates, and rollback.
 
@@ -176,21 +176,34 @@ None of these checks establishes full Tower UI compatibility, all event variants
 
 This mode is only for an operator who explicitly accepts plain-HTTP risk on a controlled private network. A LAN is not inherently trusted: another device can passively capture traffic or actively manipulate local routing and DNS. Prefer an encrypted VPN or HTTPS reverse proxy whenever possible.
 
-A trusted embedding must supply every value explicitly:
+The installed extension accepts one all-or-nothing set of non-secret environment variables. For the current operator host at `192.168.1.192`, port `4124`, and header-auth clients with no browser Origin:
+
+```bash
+GENTLE_TOWER_BRIDGE_INSECURE_LAN=1 \
+GENTLE_TOWER_BRIDGE_BIND_HOST=192.168.1.192 \
+GENTLE_TOWER_BRIDGE_PORT=4124 \
+GENTLE_TOWER_BRIDGE_AUTHORITY=192.168.1.192:4124 \
+GENTLE_TOWER_BRIDGE_ORIGINS= \
+pi -e /absolute/path/gentle-tower-bridge
+```
+
+All five variables must be present together. `GENTLE_TOWER_BRIDGE_INSECURE_LAN` accepts only `1`; the port must be canonical decimal `1`–`65535`; authority must exactly equal `<bind host>:<port>`. Empty `GENTLE_TOWER_BRIDGE_ORIGINS` explicitly selects header-auth clients. For a browser client, provide comma-separated exact HTTP(S) origins with no spaces. Invalid or partial configuration prevents the extension from loading and reports only a fixed generic configuration error.
+
+Trusted embedders can supply the equivalent object directly:
 
 ```js
 gatewayOptions: {
-  bindHost: "192.168.1.20",
-  port: 8080,
+  bindHost: "192.168.1.192",
+  port: 4124,
   allowInsecureLanBind: true,
-  authority: "192.168.1.20:8080",
-  origins: [], // header-auth clients only; otherwise list exact HTTP origins
+  authority: "192.168.1.192:4124",
+  origins: [],
 }
 ```
 
 The acknowledgement is distinct from `allowVpnBind` and the two flags cannot be combined. Only canonical IPv4 literals in `10.0.0.0/8`, `172.16.0.0/12`, or `192.168.0.0/16` are accepted. Loopback, wildcard, IPv6, mapped IPv6, link-local, CGNAT, multicast, public, hostname, CIDR, abbreviated, octal-like, and noncanonical addresses are rejected. This validates the configured address, not network ownership or safety.
 
-Use a host firewall allowlist, one disposable device, short-lived acceptance windows, private pairing delivery, and immediate local revocation. Start and running-status notifications repeat the fixed interception warning. The stock extension does not infer an interface or read gateway configuration from environment variables.
+Use a host firewall allowlist, one disposable device, short-lived acceptance windows, private pairing delivery, and immediate local revocation. Start and running-status notifications repeat the fixed interception warning. No interface, authority, origin, or port is auto-detected.
 
 ## Staged VPN-only rollout and rollback
 
@@ -220,7 +233,7 @@ The gateway forwards only `GET /api/sessions` and `GET /api/events`, with no que
 
 `listen()` defaults to `127.0.0.1` and port `0` (ephemeral) and resolves the bound address. For the recommended remote deployment, set `bindHost` to an explicit VPN interface IP and `allowVpnBind: true`; this HTTP core neither provisions TLS nor verifies VPN membership. The separate `allowInsecureLanBind: true` acknowledgement permits only one exact canonical RFC1918 IPv4 address and carries the interception warning above. The two acknowledgements cannot be combined. Both non-loopback modes require explicit authority and origins; wildcard binds remain rejected. Never expose either mode through router port-forwarding or to the public Internet. `listen()` shares one attempt and is idempotent; after full close it rejects. Await `close()` to stop admission, abort active operations and streams, destroy idle/active sockets, and await server/operation cleanup (bounded by `limits.timeoutMs`, rejecting if completion cannot be proven). Repeated/concurrent close shares cleanup. The socket registry is capped by `limits.connections`. Node's `server.close()` alone does not cancel active streams. `invalidateTarget()` cancels current work without disabling the listener. Alternatively provide `subscribeTargetInvalidation(listener)` returning an unsubscribe; the gateway releases it on close.
 
-`registerTowerBridge(pi, options)` wires one shared TowerProcess, DeviceAuth and gateway. Inject `towerOptions`, `authOptions`, `gatewayOptions`, or trusted `tower`, `auth`, `gatewayFactory` implementations for testing/embedding. Production defaults need no configuration. To deploy on a VPN, a trusted embedding must supply `gatewayOptions: { bindHost: "<VPN IP>", port: <port>, allowVpnBind: true, authority: "<exact host:port>", origins: ["<exact origin>"] }`. Experimental LAN HTTP instead uses the exact shape documented above with `allowInsecureLanBind: true`. No gateway environment variables are added; forwarded headers are never configuration.
+`registerTowerBridge(pi, options)` wires one shared TowerProcess, DeviceAuth and gateway. Inject `towerOptions`, `authOptions`, `gatewayOptions`, or trusted `tower`, `auth`, `gatewayFactory` implementations for testing/embedding. Production defaults need no configuration. To deploy on a VPN, a trusted embedding must supply `gatewayOptions: { bindHost: "<VPN IP>", port: <port>, allowVpnBind: true, authority: "<exact host:port>", origins: ["<exact origin>"] }`. Experimental LAN HTTP uses the exact object or all-or-nothing environment interface documented above. Environment configuration never carries credentials; forwarded headers are never configuration.
 
 Pair with `POST /bridge/pair`, `Content-Type: application/json`, and exactly `{ "credential": "<single-use credential>" }` (at most 1 KiB). No other fields, duplicate properties, compression, or chunked requests are accepted. On success the JSON response contains only `token`, `sessionId`, and `expiresAt`. Use that token only in the read routes' Authorization header. Responses are non-cacheable; errors are generic. Do not log either exchange body.
 

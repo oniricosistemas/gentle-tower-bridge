@@ -2,6 +2,7 @@ import http from "node:http";
 import { isIP } from "node:net";
 import { TextDecoder } from "node:util";
 import { parseTowerAnnouncement } from "./tower-process.mjs";
+import { isPrivateLanIPv4 } from "./network.mjs";
 
 const ERROR_BODY = '{"error":"Request denied"}';
 const DEFAULT_LIMITS = Object.freeze({
@@ -26,12 +27,6 @@ function deny(res) {
   securityHeaders(res);
   res.statusCode = 400;
   res.end(ERROR_BODY);
-}
-
-function isPrivateLanIPv4(host) {
-  if (isIP(host) !== 4) return false;
-  const [a, b] = host.split(".").map(Number);
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
 function configuration(options) {
