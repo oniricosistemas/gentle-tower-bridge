@@ -28,10 +28,19 @@ function deny(res) {
   res.end(ERROR_BODY);
 }
 
+function isPrivateLanIPv4(host) {
+  if (isIP(host) !== 4) return false;
+  const [a, b] = host.split(".").map(Number);
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
 function configuration(options) {
   const { authority, origins = [], bindHost = "127.0.0.1", port = 0 } = options;
   try {
-    const autoAuthority = authority === undefined && ["127.0.0.1", "::1"].includes(bindHost) && port === 0;
+    const loopback = ["127.0.0.1", "::1"].includes(bindHost);
+    const insecureLan = options.allowInsecureLanBind === true;
+    const vpn = options.allowVpnBind === true;
+    const autoAuthority = authority === undefined && loopback && port === 0;
     const checkedAuthority = autoAuthority ? "127.0.0.1" : authority;
     const url = new URL(`http://${checkedAuthority}`);
     const bindLiteral = isIP(bindHost) === 6 ? new URL(`http://[${bindHost}]/`).hostname : bindHost;
@@ -41,8 +50,10 @@ function configuration(options) {
           const parsed = new URL(origin);
           return !["http:", "https:"].includes(parsed.protocol) || parsed.origin !== origin;
         }) || !isIP(bindHost) || ["0.0.0.0", "[::]", "[::ffff:0:0]"].includes(bindLiteral) ||
-        (!["127.0.0.1", "::1"].includes(bindHost) &&
-          (options.allowVpnBind !== true || options.origins === undefined)) ||
+        (vpn && insecureLan) ||
+        (insecureLan && (loopback || !isPrivateLanIPv4(bindHost) ||
+          options.origins === undefined || authority === undefined)) ||
+        (!loopback && !insecureLan && (options.allowVpnBind !== true || options.origins === undefined)) ||
         !Number.isInteger(port) || port < 0 || port > 65535) throw Error();
     const limits = { ...DEFAULT_LIMITS, ...options.limits };
     if (Object.keys(limits).some(key => !(key in DEFAULT_LIMITS)) ||
