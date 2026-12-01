@@ -188,7 +188,7 @@ GENTLE_TOWER_BRIDGE_ORIGINS= \
 pi -e /absolute/path/gentle-tower-bridge
 ```
 
-All five variables must be present together. `GENTLE_TOWER_BRIDGE_INSECURE_LAN` accepts only `1`; the port must be canonical decimal `1`–`65535`; authority must exactly equal `<bind host>:<port>`. Empty `GENTLE_TOWER_BRIDGE_ORIGINS` explicitly selects header-auth clients. For a browser client, provide comma-separated exact HTTP(S) origins with no spaces. Invalid or partial configuration prevents the extension from loading and reports only a fixed generic configuration error.
+All five variables must be present together. `GENTLE_TOWER_BRIDGE_INSECURE_LAN` accepts only `1`; the port must be canonical decimal `1`–`65535`, excluding `80`; authority must exactly equal `<bind host>:<port>`. Empty `GENTLE_TOWER_BRIDGE_ORIGINS` explicitly selects header-auth clients. For a browser client, provide comma-separated exact HTTP(S) origins with no spaces. Invalid or partial configuration prevents the extension from loading and reports only a fixed generic configuration error.
 
 Trusted embedders can supply the equivalent object directly:
 
