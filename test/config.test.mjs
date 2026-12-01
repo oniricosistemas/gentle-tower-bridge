@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { bridgeOptionsFromEnv } from "../src/config.mjs";
+import { registerTowerBridgeFromEnv } from "../src/entrypoint.mjs";
+
+const exact = {
+  GENTLE_TOWER_BRIDGE_INSECURE_LAN: "1",
+  GENTLE_TOWER_BRIDGE_BIND_HOST: "192.168.1.192",
+  GENTLE_TOWER_BRIDGE_PORT: "4124",
+  GENTLE_TOWER_BRIDGE_AUTHORITY: "192.168.1.192:4124",
+  GENTLE_TOWER_BRIDGE_ORIGINS: "",
+};
+
+test("environment configuration is absent by default and ignores unrelated variables", () => {
+  assert.deepEqual(bridgeOptionsFromEnv({}), {});
+  assert.deepEqual(bridgeOptionsFromEnv({ PATH: "/usr/bin", GENTLE_SHELL_CONFIG: "/tmp/config" }), {});
+});
+
+test("exact insecure LAN environment maps to explicit gateway options", () => {
+  assert.deepEqual(bridgeOptionsFromEnv(exact), {
+    gatewayOptions: {
+      bindHost: "192.168.1.192",
+      port: 4124,
+      authority: "192.168.1.192:4124",
+      origins: [],
+      allowInsecureLanBind: true,
+    },
+  });
+  assert.deepEqual(bridgeOptionsFromEnv({
+    ...exact,
+    GENTLE_TOWER_BRIDGE_ORIGINS: "http://192.168.1.10:3000,https://tower.example.test",
+  }).gatewayOptions.origins, ["http://192.168.1.10:3000", "https://tower.example.test"]);
+});
+
+test("importable entrypoint wiring applies environment configuration and warning", async () => {
+  const commands = new Map();
+  registerTowerBridgeFromEnv({
+    on() {},
+    registerCommand(name, command) { commands.set(name, command); },
+  }, exact);
+  const notifications = [];
+  await commands.get("tower-bridge").handler("status", {
+    ui: { notify(message, level) { notifications.push([message, level]); } },
+  });
+  assert.deepEqual(notifications, [
+    ["Tower Bridge is stopped.", "info"],
+    ["EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.", "warning"],
+  ]);
+});
+
+test("insecure LAN environment rejects default HTTP port 80 before gateway startup", () => {
+  assert.throws(() => bridgeOptionsFromEnv({
+    ...exact,
+    GENTLE_TOWER_BRIDGE_PORT: "80",
+    GENTLE_TOWER_BRIDGE_AUTHORITY: "192.168.1.192:80",
+  }), { message: "Invalid Tower Bridge environment configuration" });
+});
+
+test("insecure LAN environment is all-or-nothing, canonical and secret-free on failure", () => {
+  const invalid = [
+    { ...exact, GENTLE_TOWER_BRIDGE_INSECURE_LAN: "0" },
+    { ...exact, GENTLE_TOWER_BRIDGE_INSECURE_LAN: "true" },
+    { ...exact, GENTLE_TOWER_BRIDGE_BIND_HOST: "" },
+    { ...exact, GENTLE_TOWER_BRIDGE_PORT: "0" },
+    { ...exact, GENTLE_TOWER_BRIDGE_PORT: "04124" },
+    { ...exact, GENTLE_TOWER_BRIDGE_PORT: "65536" },
+    { ...exact, GENTLE_TOWER_BRIDGE_AUTHORITY: "192.168.1.192:8080" },
+    { ...exact, GENTLE_TOWER_BRIDGE_ORIGINS: " http://192.168.1.10:3000" },
+    { ...exact, GENTLE_TOWER_BRIDGE_ORIGINS: "*" },
+    ...Object.keys(exact).map(key => Object.fromEntries(Object.entries(exact).filter(([name]) => name !== key))),
+  ];
+  for (const env of invalid) {
+    assert.throws(() => bridgeOptionsFromEnv(env), error => {
+      assert.equal(error.message, "Invalid Tower Bridge environment configuration");
+      assert.equal(error.message.includes("192.168.1.192"), false);
+      return true;
+    });
+  }
+});

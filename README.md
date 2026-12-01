@@ -16,7 +16,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F095C8?style=for-the-badge&labelColor=1A1218" alt="MIT license"></a>
   <a href="https://github.com/Gentleman-Programming/gentle-shell"><img src="https://img.shields.io/badge/Gentle%20Shell-extension-F095C8?style=for-the-badge&labelColor=1A1218" alt="Gentle Shell extension"></a>
   <img src="https://img.shields.io/badge/API-read--only-D7A0B8?style=for-the-badge&labelColor=1A1218" alt="Read-only API">
-  <img src="https://img.shields.io/badge/network-VPN--only-D7A0B8?style=for-the-badge&labelColor=1A1218" alt="VPN-only network boundary">
+  <img src="https://img.shields.io/badge/network-VPN%20recommended-D7A0B8?style=for-the-badge&labelColor=1A1218" alt="VPN recommended network boundary">
   <img src="https://img.shields.io/badge/tests-node%3Atest-F095C8?style=for-the-badge&labelColor=1A1218" alt="Tested with the Node.js test runner">
 </p>
 
@@ -27,7 +27,7 @@
 </p>
 
 > [!IMPORTANT]
-> The current bridge is for an explicitly configured **encrypted VPN**. Direct LAN exposure, wildcard binds, router port-forwarding, and public Internet listeners are not supported. The HTTP gateway does not provide TLS.
+> The recommended remote deployment is an explicitly configured **encrypted VPN**. An opt-in experimental mode can bind plain HTTP to one exact private RFC1918 LAN address, but it provides no TLS and exposes credentials and data to interception. Wildcard binds, router port-forwarding, and public Internet listeners remain unsupported.
 
 ## At a glance
 
@@ -39,7 +39,8 @@
 | Capability-token containment | ✅ Enforced and tested |
 | Full Tower browser UI and static assets | ⏳ Deferred |
 | Remote actions, memory, and artifacts | ⏳ Deferred |
-| Direct LAN or Internet exposure | ❌ Unsupported |
+| Direct private-LAN HTTP | ⚠️ Experimental, insecure, explicit opt-in |
+| Public Internet exposure | ❌ Unsupported |
 
 The delivery is intentionally staged:
 
@@ -70,7 +71,7 @@ Inside Pi:
 /tower-bridge stop
 ```
 
-The default listener remains on loopback and an ephemeral port. A remote pilot requires explicit VPN interface, authority, origin, and firewall configuration described in [Staged VPN-only rollout and rollback](#staged-vpn-only-rollout-and-rollback).
+The default listener remains on loopback and an ephemeral port. Prefer the explicit VPN interface, authority, origin, and firewall configuration in [Staged VPN-only rollout and rollback](#staged-vpn-only-rollout-and-rollback). The separate [experimental insecure LAN mode](#experimental-insecure-lan-http) is an acknowledged exception, not a safe equivalent.
 
 ## Read this next
 
@@ -78,15 +79,16 @@ The default listener remains on loopback and an ephemeral port. A remote pilot r
 - [Installation and removal](#pi-installation-and-removal) — temporary and persistent Pi loading.
 - [Installed Tower compatibility check](#opt-in-installed-tower-compatibility-check) — isolated, opt-in runtime proof.
 - [Evidence levels and proof limits](#evidence-levels-and-proof-limits) — what each check does and does not prove.
+- [Experimental insecure LAN HTTP](#experimental-insecure-lan-http) — exact opt-in, risks, and configuration.
 - [Local device authentication](#local-device-authentication) — pairing, sessions, expiry, and revocation.
 - [Read-only boundary](#read-only-boundary) — the exact admitted HTTP surface.
-- [Gateway core](#standalone-vpn-only-gateway-core) — embedding and deployment configuration.
+- [Gateway core](#standalone-gateway-core) — embedding and deployment configuration.
 - [SSE contract](#sse-contract) — bounded streaming and cancellation behavior.
 - [Security policy](SECURITY.md) — threat boundary, rollout gates, and rollback.
 
 ## Current state
 
-The Pi extension starts a dedicated loopback-only Gentle Tower process, then an authenticated gateway with pairing exchange, sessions reads, and bounded read-only SSE. The default listener is loopback-only on an ephemeral port. Remote deployment remains VPN-only with explicit configuration; there is no browser UI or static proxy.
+The Pi extension starts a dedicated loopback-only Gentle Tower process, then an authenticated gateway with pairing exchange, sessions reads, and bounded read-only SSE. The default listener is loopback-only on an ephemeral port. An encrypted VPN remains the recommended remote deployment; a trusted embedding may instead acknowledge the experimental private-LAN HTTP mode described below. There is no browser UI or static proxy.
 
 Loading the extension registers:
 
@@ -168,10 +170,46 @@ Startup, each HTTP operation including its body, and the first SSE event have fi
 
 None of these checks establishes full Tower UI compatibility, all event variants, production hardening, or support for static assets, actions, memory, artifacts, or an Internet relay.
 
+## Experimental insecure LAN HTTP
+
+> [!CAUTION]
+> **EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.**
+
+This mode is only for an operator who explicitly accepts plain-HTTP risk on a controlled private network. A LAN is not inherently trusted: another device can passively capture traffic or actively manipulate local routing and DNS. Prefer an encrypted VPN or HTTPS reverse proxy whenever possible.
+
+The installed extension accepts one all-or-nothing set of non-secret environment variables. Replace the example private address with the exact LAN interface of the operator host. For port `4124` and header-auth clients with no browser Origin:
+
+```bash
+GENTLE_TOWER_BRIDGE_INSECURE_LAN=1 \
+GENTLE_TOWER_BRIDGE_BIND_HOST=192.168.1.10 \
+GENTLE_TOWER_BRIDGE_PORT=4124 \
+GENTLE_TOWER_BRIDGE_AUTHORITY=192.168.1.10:4124 \
+GENTLE_TOWER_BRIDGE_ORIGINS= \
+pi -e /absolute/path/gentle-tower-bridge
+```
+
+All five variables must be present together. `GENTLE_TOWER_BRIDGE_INSECURE_LAN` accepts only `1`; the port must be canonical decimal `1`–`65535`, excluding `80`; authority must exactly equal `<bind host>:<port>`. Empty `GENTLE_TOWER_BRIDGE_ORIGINS` explicitly selects header-auth clients. For a browser client, provide comma-separated exact HTTP(S) origins with no spaces. Invalid or partial configuration prevents the extension from loading and reports only a fixed generic configuration error.
+
+Trusted embedders can supply the equivalent object directly:
+
+```js
+gatewayOptions: {
+  bindHost: "192.168.1.10",
+  port: 4124,
+  allowInsecureLanBind: true,
+  authority: "192.168.1.10:4124",
+  origins: [],
+}
+```
+
+The acknowledgement is distinct from `allowVpnBind` and the two flags cannot be combined. Only canonical IPv4 literals in `10.0.0.0/8`, `172.16.0.0/12`, or `192.168.0.0/16` are accepted. Loopback, wildcard, IPv6, mapped IPv6, link-local, CGNAT, multicast, public, hostname, CIDR, abbreviated, octal-like, and noncanonical addresses are rejected. This validates the configured address, not network ownership or safety.
+
+Use a host firewall allowlist, one disposable device, short-lived acceptance windows, private pairing delivery, and immediate local revocation. Start and running-status notifications repeat the fixed interception warning. No interface, authority, origin, or port is auto-detected.
+
 ## Staged VPN-only rollout and rollback
 
 1. Keep the default loopback configuration while running synthetic tests. Obtain explicit permission before executing the installed check; record only pass/fixed stage, date and operator-selected version metadata, never bodies or secrets. Separately gate isolated Pi loading before a remote pilot.
-2. The operator approves a specific VPN interface IP, port, exact Host authority and exact origins (or explicitly empty list for header-auth clients). Configure them in a trusted embedding via `gatewayOptions` below; the stock command does not infer VPN configuration. Verify an encrypted VPN and firewall allowlist restricted to the chosen test devices. No wildcard bind, direct LAN exposure, router port-forwarding or public Internet listener.
+2. The operator approves a specific VPN interface IP, port, exact Host authority and exact origins (or explicitly empty list for header-auth clients). Configure them in a trusted embedding via `gatewayOptions` below; the stock command does not infer VPN configuration. Verify an encrypted VPN and firewall allowlist restricted to the chosen test devices. No wildcard bind, insecure-LAN option, router port-forwarding or public Internet listener belongs in this VPN acceptance path.
 3. Use one disposable device and short, operator-controlled acceptance window. Deliver a single-use credential privately; use header-auth HTTP clients for **sessions/events only**. Verify unauthorized requests and pairing replay fail, allowed reads work, and action/static requests fail. Do not collect request/response bodies or authentication headers in logs.
 4. Revoke the device locally and verify its active SSE closes and both old-token reads fail. Explicit fresh local pairing must be required to authorize it again. Stop the bridge, verify the listener is closed and Tower has exited; session shutdown is a second rollback path. Remove persistent Pi registration if abandoning the pilot; withdraw firewall access/configuration as well.
 5. Only after the first-device gates pass, authorize a second disposable device in a separately approved, time-bounded acceptance window. Verify independent access, selective revocation, stop/shutdown and closed-port behavior from that device. End the window by revoking both devices and stopping the gateway. Any unexplained exposure or cleanup failure blocks expansion.
@@ -190,13 +228,13 @@ Defaults are five-minute pairings, eight-hour sessions, and a combined cap of 1,
 
 The gateway forwards only `GET /api/sessions` and `GET /api/events`, with no query or body and exactly one `Authorization: Bearer <token>` header. `POST /bridge/pair` is a local exchange, not a Tower proxy route. Static assets, other APIs, and other methods are denied. `Last-Event-ID` is unsupported and rejected on the SSE route. Tokens in URLs or cookies never authenticate. Use a fetch/HTTP streaming client capable of setting Authorization; native browser EventSource and UI integration are out of scope. The older `authorizeTowerRequest` policy does not grant additional gateway authority. See [SECURITY.md](SECURITY.md).
 
-## Standalone VPN-only gateway core
+## Standalone gateway core
 
 `src/gateway.mjs` exports `createGateway({ auth, getTarget, authority, origins, ...options })`, returning `{ handler, server, listen, close, invalidateTarget }`. Supply a `DeviceAuth`, a provider returning the dedicated `TowerProcess.getTarget()` announcement, the exact client-facing Host authority (including port if used), and an array of exact permitted origins. Only for loopback + ephemeral port, `authority` may be omitted: `listen()` derives the accepted authority from its own bound address, never from a request Host; before listen, admission fails closed. For non-loopback binds, authority and origins (possibly an explicitly empty array) must be configured. A missing Origin is permitted for header-auth clients; a supplied Origin must match. No forwarded header establishes trust.
 
-`listen()` defaults to `127.0.0.1` and port `0` (ephemeral) and resolves the bound address. Set `bindHost` to an explicit VPN interface IP and `allowVpnBind: true` to opt into a non-loopback listener; wildcard binds are rejected. Set `port` explicitly if needed. Only deploy over a trusted encrypted VPN with host firewall restrictions; this HTTP core neither provisions TLS nor verifies that an interface belongs to a VPN. Do not expose it directly to a LAN or the Internet. `listen()` shares one attempt and is idempotent; after full close it rejects. Await `close()` to stop admission, abort active operations and streams, destroy idle/active sockets, and await server/operation cleanup (bounded by `limits.timeoutMs`, rejecting if completion cannot be proven). Repeated/concurrent close shares cleanup. The socket registry is capped by `limits.connections`. Node's `server.close()` alone does not cancel active streams. `invalidateTarget()` cancels current work without disabling the listener. Alternatively provide `subscribeTargetInvalidation(listener)` returning an unsubscribe; the gateway releases it on close.
+`listen()` defaults to `127.0.0.1` and port `0` (ephemeral) and resolves the bound address. For the recommended remote deployment, set `bindHost` to an explicit VPN interface IP and `allowVpnBind: true`; this HTTP core neither provisions TLS nor verifies VPN membership. The separate `allowInsecureLanBind: true` acknowledgement permits only one exact canonical RFC1918 IPv4 address and carries the interception warning above. The two acknowledgements cannot be combined. Both non-loopback modes require explicit authority and origins; wildcard binds remain rejected. Never expose either mode through router port-forwarding or to the public Internet. `listen()` shares one attempt and is idempotent; after full close it rejects. Await `close()` to stop admission, abort active operations and streams, destroy idle/active sockets, and await server/operation cleanup (bounded by `limits.timeoutMs`, rejecting if completion cannot be proven). Repeated/concurrent close shares cleanup. The socket registry is capped by `limits.connections`. Node's `server.close()` alone does not cancel active streams. `invalidateTarget()` cancels current work without disabling the listener. Alternatively provide `subscribeTargetInvalidation(listener)` returning an unsubscribe; the gateway releases it on close.
 
-`registerTowerBridge(pi, options)` wires one shared TowerProcess, DeviceAuth and gateway. Inject `towerOptions`, `authOptions`, `gatewayOptions`, or trusted `tower`, `auth`, `gatewayFactory` implementations for testing/embedding. Production defaults need no configuration. To deploy on a VPN, a trusted embedding must supply `gatewayOptions: { bindHost: "<VPN IP>", port: <port>, allowVpnBind: true, authority: "<exact host:port>", origins: ["<exact origin>"] }`. No gateway environment variables are added; forwarded headers are never configuration.
+`registerTowerBridge(pi, options)` wires one shared TowerProcess, DeviceAuth and gateway. Inject `towerOptions`, `authOptions`, `gatewayOptions`, or trusted `tower`, `auth`, `gatewayFactory` implementations for testing/embedding. Production defaults need no configuration. To deploy on a VPN, a trusted embedding must supply `gatewayOptions: { bindHost: "<VPN IP>", port: <port>, allowVpnBind: true, authority: "<exact host:port>", origins: ["<exact origin>"] }`. Experimental LAN HTTP uses the exact object or all-or-nothing environment interface documented above. Environment configuration never carries credentials; forwarded headers are never configuration.
 
 Pair with `POST /bridge/pair`, `Content-Type: application/json`, and exactly `{ "credential": "<single-use credential>" }` (at most 1 KiB). No other fields, duplicate properties, compression, or chunked requests are accepted. On success the JSON response contains only `token`, `sessionId`, and `expiresAt`. Use that token only in the read routes' Authorization header. Responses are non-cacheable; errors are generic. Do not log either exchange body.
 

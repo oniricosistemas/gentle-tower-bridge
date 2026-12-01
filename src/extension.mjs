@@ -3,6 +3,7 @@ import { DeviceAuth } from "./device-auth.mjs";
 import { createGateway } from "./gateway.mjs";
 
 const USAGE = "Usage: /tower-bridge [start|stop|status|pair <device-id>|devices|revoke <device-id>]";
+const INSECURE_LAN_WARNING = "EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.";
 
 function location(target) {
   return `${target.host}:${target.port}`;
@@ -12,6 +13,7 @@ export function registerTowerBridge(pi, options = {}) {
   const tower = options.tower ?? new TowerProcess(options.towerOptions);
   const auth = options.auth ?? new DeviceAuth(options.authOptions);
   const gatewayFactory = options.gatewayFactory ?? createGateway;
+  const insecureLan = options.gatewayOptions?.allowInsecureLanBind === true;
   let gateway, address, starting, stopping;
   let generation = 0;
   const gatewayLocation = () => address ? ` Gateway on ${address.address.includes(":") ? `[${address.address}]` : address.address}:${address.port}.` : "";
@@ -117,6 +119,7 @@ export function registerTowerBridge(pi, options = {}) {
             : "Tower Bridge is stopped.",
           "info",
         );
+        if (insecureLan) ctx.ui.notify(INSECURE_LAN_WARNING, "warning");
         return;
       }
 
@@ -125,6 +128,7 @@ export function registerTowerBridge(pi, options = {}) {
           const result = await start();
           if (result.generation !== generation) throw new Error("Tower Bridge start cancelled.");
           ctx.ui.notify(`Tower Bridge started on ${location(result.target)}.${gatewayLocation()}`, "info");
+          if (insecureLan) ctx.ui.notify(INSECURE_LAN_WARNING, "warning");
         } catch {
           ctx.ui.notify(
             "Tower Bridge could not start.",
