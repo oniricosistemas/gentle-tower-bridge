@@ -46,8 +46,8 @@ function configuration(options) {
           return !["http:", "https:"].includes(parsed.protocol) || parsed.origin !== origin;
         }) || !isIP(bindHost) || ["0.0.0.0", "[::]", "[::ffff:0:0]"].includes(bindLiteral) ||
         (vpn && insecureLan) ||
-        (insecureLan && (loopback || !isPrivateLanIPv4(bindHost) ||
-          options.origins === undefined || authority === undefined)) ||
+        (insecureLan && (loopback || !isPrivateLanIPv4(bindHost) || port === 0 ||
+          options.origins === undefined || authority !== `${bindHost}:${port}`)) ||
         (!loopback && !insecureLan && (options.allowVpnBind !== true || options.origins === undefined)) ||
         !Number.isInteger(port) || port < 0 || port > 65535) throw Error();
     const limits = { ...DEFAULT_LIMITS, ...options.limits };

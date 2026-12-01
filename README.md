@@ -177,13 +177,13 @@ None of these checks establishes full Tower UI compatibility, all event variants
 
 This mode is only for an operator who explicitly accepts plain-HTTP risk on a controlled private network. A LAN is not inherently trusted: another device can passively capture traffic or actively manipulate local routing and DNS. Prefer an encrypted VPN or HTTPS reverse proxy whenever possible.
 
-The installed extension accepts one all-or-nothing set of non-secret environment variables. For the current operator host at `192.168.1.192`, port `4124`, and header-auth clients with no browser Origin:
+The installed extension accepts one all-or-nothing set of non-secret environment variables. Replace the example private address with the exact LAN interface of the operator host. For port `4124` and header-auth clients with no browser Origin:
 
 ```bash
 GENTLE_TOWER_BRIDGE_INSECURE_LAN=1 \
-GENTLE_TOWER_BRIDGE_BIND_HOST=192.168.1.192 \
+GENTLE_TOWER_BRIDGE_BIND_HOST=192.168.1.10 \
 GENTLE_TOWER_BRIDGE_PORT=4124 \
-GENTLE_TOWER_BRIDGE_AUTHORITY=192.168.1.192:4124 \
+GENTLE_TOWER_BRIDGE_AUTHORITY=192.168.1.10:4124 \
 GENTLE_TOWER_BRIDGE_ORIGINS= \
 pi -e /absolute/path/gentle-tower-bridge
 ```
@@ -194,10 +194,10 @@ Trusted embedders can supply the equivalent object directly:
 
 ```js
 gatewayOptions: {
-  bindHost: "192.168.1.192",
+  bindHost: "192.168.1.10",
   port: 4124,
   allowInsecureLanBind: true,
-  authority: "192.168.1.192:4124",
+  authority: "192.168.1.10:4124",
   origins: [],
 }
 ```

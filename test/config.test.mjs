@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { bridgeOptionsFromEnv } from "../src/config.mjs";
-import towerBridge from "../src/index.ts";
+import { registerTowerBridgeFromEnv } from "../src/entrypoint.mjs";
 
 const exact = {
   GENTLE_TOWER_BRIDGE_INSECURE_LAN: "1",
@@ -33,29 +33,28 @@ test("exact insecure LAN environment maps to explicit gateway options", () => {
   }).gatewayOptions.origins, ["http://192.168.1.10:3000", "https://tower.example.test"]);
 });
 
-test("extension entrypoint applies the environment configuration and warning", async () => {
-  const saved = Object.fromEntries(Object.keys(exact).map(name => [name, process.env[name]]));
+test("importable entrypoint wiring applies environment configuration and warning", async () => {
   const commands = new Map();
-  try {
-    Object.assign(process.env, exact);
-    towerBridge({
-      on() {},
-      registerCommand(name, command) { commands.set(name, command); },
-    });
-    const notifications = [];
-    await commands.get("tower-bridge").handler("status", {
-      ui: { notify(message, level) { notifications.push([message, level]); } },
-    });
-    assert.deepEqual(notifications, [
-      ["Tower Bridge is stopped.", "info"],
-      ["EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.", "warning"],
-    ]);
-  } finally {
-    for (const [name, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-  }
+  registerTowerBridgeFromEnv({
+    on() {},
+    registerCommand(name, command) { commands.set(name, command); },
+  }, exact);
+  const notifications = [];
+  await commands.get("tower-bridge").handler("status", {
+    ui: { notify(message, level) { notifications.push([message, level]); } },
+  });
+  assert.deepEqual(notifications, [
+    ["Tower Bridge is stopped.", "info"],
+    ["EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.", "warning"],
+  ]);
+});
+
+test("insecure LAN environment rejects default HTTP port 80 before gateway startup", () => {
+  assert.throws(() => bridgeOptionsFromEnv({
+    ...exact,
+    GENTLE_TOWER_BRIDGE_PORT: "80",
+    GENTLE_TOWER_BRIDGE_AUTHORITY: "192.168.1.192:80",
+  }), { message: "Invalid Tower Bridge environment configuration" });
 });
 
 test("insecure LAN environment is all-or-nothing, canonical and secret-free on failure", () => {

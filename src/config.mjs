@@ -27,7 +27,7 @@ export function bridgeOptionsFromEnv(env = process.env) {
     if (!isPrivateLanIPv4(bindHost) || !/^[1-9][0-9]{0,4}$/.test(portText) ||
         typeof authority !== "string" || typeof originsText !== "string") invalid();
     const port = Number(portText);
-    if (!Number.isSafeInteger(port) || port > 65535 || authority !== `${bindHost}:${port}`) invalid();
+    if (!Number.isSafeInteger(port) || port === 80 || port > 65535 || authority !== `${bindHost}:${port}`) invalid();
 
     const origins = originsText === "" ? [] : originsText.split(",");
     if (origins.some(origin => {

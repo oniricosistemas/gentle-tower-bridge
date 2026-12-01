@@ -6,6 +6,7 @@ import http from "node:http";
 import net from "node:net";
 import { DeviceAuth } from "../src/device-auth.mjs";
 import { createGateway } from "../src/gateway.mjs";
+import { isPrivateLanIPv4 } from "../src/network.mjs";
 
 const capability = "privateCapability_123456789";
 const target = { schema: "gentle-shell.tower/v1", host: "127.0.0.1", port: 45678,
@@ -310,11 +311,22 @@ test("upstream establishment and body deadlines fail generically", async () => {
 test("listen rejects wildcard and implicit VPN binding", async () => {
   for (const options of [{ bindHost: "0.0.0.0", allowVpnBind: true }, { bindHost: "::", allowVpnBind: true },
     { bindHost: "0:0:0:0:0:0:0:0", allowVpnBind: true }, { bindHost: "::ffff:0.0.0.0", allowVpnBind: true },
-    { bindHost: "10.0.0.1" }, { authority: undefined, bindHost: "10.0.0.1", allowVpnBind: true }, { authority: "evil/path" }, { origins: ["*"] },
+    { bindHost: "10.0.0.1" }, { authority: undefined, bindHost: "10.0.0.1", allowVpnBind: true },
+    { bindHost: "203.0.113.10", port: 80, authority: "203.0.113.10:80", origins: [], allowVpnBind: true },
+    { authority: "evil/path" }, { origins: ["*"] },
     { limits: { pairBytes: 1025 } }, { limits: { responseBytes: 0 } },
     { limits: { streams: 0 } }, { limits: { eventBytes: -1 } },
     { limits: { eventBytes: 1.5 } }, { setTimeout: 42 }, { clearTimeout: 42 }]) {
     assert.throws(() => fixture(options), /Invalid gateway configuration/);
+  }
+});
+
+test("private LAN classification accepts RFC1918 and rejects public and CGNAT addresses", () => {
+  for (const host of ["10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.192"]) {
+    assert.equal(isPrivateLanIPv4(host), true);
+  }
+  for (const host of ["8.8.8.8", "100.64.0.1", "127.0.0.1", "169.254.1.1", "224.0.0.1"]) {
+    assert.equal(isPrivateLanIPv4(host), false);
   }
 });
 
@@ -346,6 +358,9 @@ test("experimental insecure LAN binding requires a distinct acknowledgement and 
     { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080", origins: [], allowInsecureLanBind: "true" },
     { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080", origins: undefined, allowInsecureLanBind: true },
     { bindHost: "192.168.1.20", port: 8080, authority: undefined, origins: [], allowInsecureLanBind: true },
+    { bindHost: "192.168.1.20", port: 0, authority: "192.168.1.20:0", origins: [], allowInsecureLanBind: true },
+    { bindHost: "192.168.1.20", port: 80, authority: "192.168.1.20:80", origins: [], allowInsecureLanBind: true },
+    { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.21:8080", origins: [], allowInsecureLanBind: true },
     { bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080", origins: [], allowVpnBind: true, allowInsecureLanBind: true },
   ]) {
     assert.throws(() => fixture(options), /Invalid gateway configuration/);
@@ -384,6 +399,8 @@ test("experimental LAN bind uses the exact private interface and retains read-on
   const { token } = session(auth);
   assert.equal((await invoke(gateway, { host: lanAuthority,
     headers: ["Authorization", `Bearer ${token}`] })).statusCode, 200);
+  assertDenied(await invoke(gateway, { host: "192.168.1.21:8080",
+    headers: ["Authorization", `Bearer ${token}`] }), [token]);
   assertDenied(await invoke(gateway, { method: "POST", url: "/api/action", host: lanAuthority,
     headers: ["Authorization", `Bearer ${token}`] }), [token]);
   assert.equal(calls.length, 1);
