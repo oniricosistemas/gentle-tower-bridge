@@ -74,7 +74,7 @@ const API_ROUTES = Object.freeze(["/bridge/pair", "/api/sessions", "/api/events"
 // Printable path without whitespace, controls or backslashes. The capability
 // prefix itself is verified against the live target inside the handler.
 const UI_PATH = /^\/[^\x00-\x20\x7f\\]*$/;
-const UI_REQUEST_STRIPPED = /^(host|connection|keep-alive|transfer-encoding|upgrade|te|trailer|proxy-.*|origin|accept-encoding|content-length)$/i;
+const UI_REQUEST_STRIPPED = /^(host|connection|keep-alive|transfer-encoding|upgrade|te|trailer|proxy-.*|forwarded|x-forwarded-.*|via|origin|accept-encoding|content-length)$/i;
 const UI_RESPONSE_STRIPPED = /^(connection|keep-alive|transfer-encoding|upgrade|trailer|proxy-.*|access-control-.*|content-encoding)$/i;
 
 function admission(req, config) {
@@ -454,6 +454,12 @@ export function createGateway(options = {}) {
         if (pathOnly !== capability && !pathOnly.startsWith(`${capability}/`)) return deny(res);
         if (/(^|\/)\.\.?(\/|$)/.test(pathOnly)) return deny(res);
         const destination = new URL(request.url, target.url);
+        // The WHATWG parser resolves percent-encoded dot segments, so the raw
+        // check above is not enough: re-check the normalized destination so no
+        // spelling can leave the live capability subtree.
+        const normalizedPath = destination.pathname.replace(/\/$/, "");
+        if (destination.origin !== new URL(target.url).origin ||
+            (normalizedPath !== capability && !normalizedPath.startsWith(`${capability}/`))) return deny(res);
         const forward = {};
         for (const [key, value] of Object.entries(request.headers)) {
           if (!UI_REQUEST_STRIPPED.test(key)) forward[key] = value;

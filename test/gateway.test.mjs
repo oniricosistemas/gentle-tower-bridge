@@ -983,3 +983,57 @@ test("closed gateway denies LAN UI requests", async () => {
   assertDenied(await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` }));
   assert.equal(calls.length, 0);
 });
+
+test("LAN UI denies percent-encoded dot-segment escapes before upstream", async () => {
+  const { calls, gateway } = uiFixture();
+  for (const url of [`${capabilityPath}/%2e%2e/secret`, `${capabilityPath}/%2E%2E/secret`,
+    `${capabilityPath}/a/%2e%2e/%2e%2e/secret`, `${capabilityPath}/.%2e/secret`]) {
+    assertDenied(await invoke(gateway, { host: lanAuthority, url }));
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("LAN UI denies non-success upstream responses without leaking them", async () => {
+  for (const status of [302, 404, 502]) {
+    const upstreamCalls = [];
+    const { gateway } = uiFixture({
+      transport: async (url, init) => {
+        upstreamCalls.push({ url: url.toString(), method: init.method });
+        return { statusCode: status,
+          headers: { "content-type": "text/plain", location: "http://127.0.0.1:45678/secret" },
+          body: Readable.from(["upstream body that must not leak"]) };
+      },
+    });
+    const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+    assertDenied(res);
+    assert.equal(res.body.includes("upstream body"), false);
+    assert.equal(res.body.includes("127.0.0.1"), false);
+    assert.equal(upstreamCalls.length, 1);
+  }
+});
+
+test("LAN UI bounds request bodies by content-length", async () => {
+  const { calls, gateway } = uiFixture();
+  const res = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/upload`,
+    headers: ["Content-Type", "application/json", "Content-Length", String(1024 * 1024 + 1)],
+    body: "x",
+  });
+  assertDenied(res);
+  assert.equal(calls.length, 0);
+});
+
+test("LAN UI strips proxy-forwarding headers and keeps browser cookies", async () => {
+  const { calls, gateway } = uiFixture();
+  const res = await invoke(gateway, {
+    host: lanAuthority, url: `${capabilityPath}/`,
+    headers: ["X-Forwarded-For", "10.0.0.9", "Forwarded", "for=10.0.0.9", "Via", "1.1 proxy",
+      "Cookie", "session=abc"],
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].headers["x-forwarded-for"], undefined);
+  assert.equal(calls[0].headers.forwarded, undefined);
+  assert.equal(calls[0].headers.via, undefined);
+  assert.equal(calls[0].headers.cookie, "session=abc");
+});
