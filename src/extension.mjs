@@ -81,8 +81,16 @@ export function registerTowerBridge(pi, options = {}) {
     async handler(args, ctx) {
       const [action = "status", ...parameters] = args.trim().split(/\s+/).filter(Boolean);
       const takesDevice = action === "pair" || action === "revoke";
+      // Only a bound listener counts as LAN exposure. Snapshot at command entry,
+      // so every command path (including usage errors) repeats the warning while
+      // the insecure-LAN gateway is actually listening.
+      const listenerBoundAtEntry = insecureLan && address !== undefined;
+      const warnIfExposedAtEntry = () => {
+        if (listenerBoundAtEntry) ctx.ui.notify(INSECURE_LAN_WARNING, "warning");
+      };
       if (takesDevice ? parameters.length !== 1 || !/^[A-Za-z0-9_-]{1,64}$/.test(parameters[0]) : parameters.length !== 0) {
         ctx.ui.notify(USAGE, "error");
+        warnIfExposedAtEntry();
         return;
       }
 
@@ -97,17 +105,20 @@ export function registerTowerBridge(pi, options = {}) {
           if (pairing) auth.revokePairing(pairing.credential);
           ctx.ui.notify("Tower Bridge pairing could not be created.", "error");
         }
+        warnIfExposedAtEntry();
         return;
       }
 
       if (action === "devices") {
         ctx.ui.notify(`Tower Bridge devices: ${JSON.stringify(auth.getStatus())}`, "info");
+        warnIfExposedAtEntry();
         return;
       }
 
       if (action === "revoke") {
         const revoked = auth.revokeDevice(parameters[0]);
         ctx.ui.notify(revoked ? "Tower Bridge device revoked." : "Tower Bridge device has no active credentials.", "info");
+        warnIfExposedAtEntry();
         return;
       }
 
@@ -134,6 +145,9 @@ export function registerTowerBridge(pi, options = {}) {
             "Tower Bridge could not start.",
             "error",
           );
+          // A failed start in LAN mode still attempted an exposed bind: keep the
+          // interception warning visible on the failure path too.
+          if (insecureLan) ctx.ui.notify(INSECURE_LAN_WARNING, "warning");
         }
         return;
       }
@@ -146,10 +160,12 @@ export function registerTowerBridge(pi, options = {}) {
         } catch {
           ctx.ui.notify("Tower Bridge cleanup failed.", "error");
         }
+        warnIfExposedAtEntry();
         return;
       }
 
       ctx.ui.notify(USAGE, "error");
+      warnIfExposedAtEntry();
     },
   });
 

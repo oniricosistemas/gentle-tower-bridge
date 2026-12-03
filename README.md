@@ -204,7 +204,7 @@ gatewayOptions: {
 
 The acknowledgement is distinct from `allowVpnBind` and the two flags cannot be combined. Only canonical IPv4 literals in `10.0.0.0/8`, `172.16.0.0/12`, or `192.168.0.0/16` are accepted. Loopback, wildcard, IPv6, mapped IPv6, link-local, CGNAT, multicast, public, hostname, CIDR, abbreviated, octal-like, and noncanonical addresses are rejected. This validates the configured address, not network ownership or safety.
 
-Use a host firewall allowlist, one disposable device, short-lived acceptance windows, private pairing delivery, and immediate local revocation. Start and running-status notifications repeat the fixed interception warning. No interface, authority, origin, or port is auto-detected.
+Use a host firewall allowlist, one disposable device, short-lived acceptance windows, private pairing delivery, and immediate local revocation. Start (success or failure), running-status, and every command issued while the LAN listener is active repeat the fixed interception warning. No interface, authority, origin, or port is auto-detected.
 
 ## Staged VPN-only rollout and rollback
 

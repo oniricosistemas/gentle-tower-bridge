@@ -57,6 +57,25 @@ test("insecure LAN environment rejects default HTTP port 80 before gateway start
   }), { message: "Invalid Tower Bridge environment configuration" });
 });
 
+test("unexpected internal reader failures are not reported as configuration errors", () => {
+  const env = { ...exact };
+  Object.defineProperty(env, "GENTLE_TOWER_BRIDGE_PORT", {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error("internal configuration reader bug"); },
+  });
+  assert.throws(() => bridgeOptionsFromEnv(env), {
+    message: "internal configuration reader bug",
+  });
+});
+
+test("malformed origin values keep the exact fixed configuration error", () => {
+  assert.throws(() => bridgeOptionsFromEnv({
+    ...exact,
+    GENTLE_TOWER_BRIDGE_ORIGINS: "://not-a-url",
+  }), { message: "Invalid Tower Bridge environment configuration" });
+});
+
 test("insecure LAN environment is all-or-nothing, canonical and secret-free on failure", () => {
   const invalid = [
     { ...exact, GENTLE_TOWER_BRIDGE_INSECURE_LAN: "0" },
