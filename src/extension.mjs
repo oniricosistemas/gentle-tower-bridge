@@ -85,6 +85,12 @@ export function registerTowerBridge(pi, options = {}) {
         ctx.ui.notify(USAGE, "error");
         return;
       }
+      // Snapshot exposure at command entry: every command issued while the
+      // insecure-LAN listener is active repeats the interception warning.
+      const listenerActive = Boolean(gateway || tower.getTarget() || starting);
+      const warnWhenExposed = () => {
+        if (insecureLan && listenerActive) ctx.ui.notify(INSECURE_LAN_WARNING, "warning");
+      };
 
       if (action === "pair") {
         let pairing;
@@ -97,17 +103,20 @@ export function registerTowerBridge(pi, options = {}) {
           if (pairing) auth.revokePairing(pairing.credential);
           ctx.ui.notify("Tower Bridge pairing could not be created.", "error");
         }
+        warnWhenExposed();
         return;
       }
 
       if (action === "devices") {
         ctx.ui.notify(`Tower Bridge devices: ${JSON.stringify(auth.getStatus())}`, "info");
+        warnWhenExposed();
         return;
       }
 
       if (action === "revoke") {
         const revoked = auth.revokeDevice(parameters[0]);
         ctx.ui.notify(revoked ? "Tower Bridge device revoked." : "Tower Bridge device has no active credentials.", "info");
+        warnWhenExposed();
         return;
       }
 
@@ -134,6 +143,9 @@ export function registerTowerBridge(pi, options = {}) {
             "Tower Bridge could not start.",
             "error",
           );
+          // A failed start in LAN mode still attempted an exposed bind: keep the
+          // interception warning visible on the failure path too.
+          if (insecureLan) ctx.ui.notify(INSECURE_LAN_WARNING, "warning");
         }
         return;
       }
@@ -146,6 +158,7 @@ export function registerTowerBridge(pi, options = {}) {
         } catch {
           ctx.ui.notify("Tower Bridge cleanup failed.", "error");
         }
+        warnWhenExposed();
         return;
       }
 

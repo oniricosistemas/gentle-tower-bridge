@@ -129,6 +129,78 @@ test("experimental insecure LAN start and status emit the fixed interception war
   assert.equal(JSON.stringify(harness.notifications).includes("upstream-secret-token"), false);
 });
 
+test("insecure LAN warning repeats on start failure and on active-listener commands", async () => {
+  const warning = "EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.";
+  const gatewayOptions = {
+    bindHost: "192.168.1.20", port: 8080, authority: "192.168.1.20:8080",
+    origins: [], allowInsecureLanBind: true,
+  };
+
+  const failing = createHarness({
+    gatewayOptions,
+    gatewayFactory: () => ({
+      listen: async () => { throw new Error("bind failed"); },
+      close: async () => {},
+    }),
+  });
+  await failing.commands.get("tower-bridge").handler("start", failing.ctx);
+  assert.deepEqual(failing.notifications, [
+    ["Tower Bridge could not start.", "error"],
+    [warning, "warning"],
+  ]);
+
+  const live = createHarness({
+    gatewayOptions,
+    gatewayFactory: () => ({
+      listen: async () => ({ address: "192.168.1.20", port: 8080 }),
+      close: async () => {},
+    }),
+  });
+  const command = live.commands.get("tower-bridge");
+  await command.handler("start", live.ctx);
+  live.notifications.length = 0;
+
+  await command.handler("devices", live.ctx);
+  assert.deepEqual(live.notifications.slice(-2), [
+    ["Tower Bridge devices: {\"pairings\":[],\"sessions\":[]}", "info"],
+    [warning, "warning"],
+  ]);
+
+  live.notifications.length = 0;
+  await command.handler("revoke nobody", live.ctx);
+  assert.deepEqual(live.notifications.slice(-2), [
+    ["Tower Bridge device has no active credentials.", "info"],
+    [warning, "warning"],
+  ]);
+
+  live.notifications.length = 0;
+  await command.handler("pair pilot-1", live.ctx);
+  assert.deepEqual(live.notifications.slice(-2), [
+    ["Tower Bridge pairing could not be created.", "error"],
+    [warning, "warning"],
+  ]);
+
+  live.notifications.length = 0;
+  await command.handler("stop", live.ctx);
+  assert.deepEqual(live.notifications.slice(-2), [
+    ["Tower Bridge stopped.", "info"],
+    [warning, "warning"],
+  ]);
+
+  assert.equal(JSON.stringify(live.notifications).includes("upstream-secret-token"), false);
+});
+
+test("loopback commands never emit the insecure LAN warning", async () => {
+  const harness = createHarness({
+    gatewayFactory: () => ({
+      listen: async () => { throw new Error("bind failed"); },
+      close: async () => {},
+    }),
+  });
+  await harness.commands.get("tower-bridge").handler("start", harness.ctx);
+  assert.deepEqual(harness.notifications, [["Tower Bridge could not start.", "error"]]);
+});
+
 test("local pairing, status and revocation never notify credentials or bearer tokens", async () => {
   const auth = new DeviceAuth();
   const harness = createHarness({ auth });
