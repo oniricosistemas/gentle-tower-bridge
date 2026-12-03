@@ -81,16 +81,18 @@ export function registerTowerBridge(pi, options = {}) {
     async handler(args, ctx) {
       const [action = "status", ...parameters] = args.trim().split(/\s+/).filter(Boolean);
       const takesDevice = action === "pair" || action === "revoke";
+      // Only a bound listener counts as LAN exposure. Snapshot at command entry,
+      // so every command path (including usage errors) repeats the warning while
+      // the insecure-LAN gateway is actually listening.
+      const listenerBoundAtEntry = insecureLan && address !== undefined;
+      const warnIfExposedAtEntry = () => {
+        if (listenerBoundAtEntry) ctx.ui.notify(INSECURE_LAN_WARNING, "warning");
+      };
       if (takesDevice ? parameters.length !== 1 || !/^[A-Za-z0-9_-]{1,64}$/.test(parameters[0]) : parameters.length !== 0) {
         ctx.ui.notify(USAGE, "error");
+        warnIfExposedAtEntry();
         return;
       }
-      // Snapshot exposure at command entry: every command issued while the
-      // insecure-LAN listener is active repeats the interception warning.
-      const listenerActive = Boolean(gateway || tower.getTarget() || starting);
-      const warnWhenExposed = () => {
-        if (insecureLan && listenerActive) ctx.ui.notify(INSECURE_LAN_WARNING, "warning");
-      };
 
       if (action === "pair") {
         let pairing;
@@ -103,20 +105,20 @@ export function registerTowerBridge(pi, options = {}) {
           if (pairing) auth.revokePairing(pairing.credential);
           ctx.ui.notify("Tower Bridge pairing could not be created.", "error");
         }
-        warnWhenExposed();
+        warnIfExposedAtEntry();
         return;
       }
 
       if (action === "devices") {
         ctx.ui.notify(`Tower Bridge devices: ${JSON.stringify(auth.getStatus())}`, "info");
-        warnWhenExposed();
+        warnIfExposedAtEntry();
         return;
       }
 
       if (action === "revoke") {
         const revoked = auth.revokeDevice(parameters[0]);
         ctx.ui.notify(revoked ? "Tower Bridge device revoked." : "Tower Bridge device has no active credentials.", "info");
-        warnWhenExposed();
+        warnIfExposedAtEntry();
         return;
       }
 
@@ -158,11 +160,12 @@ export function registerTowerBridge(pi, options = {}) {
         } catch {
           ctx.ui.notify("Tower Bridge cleanup failed.", "error");
         }
-        warnWhenExposed();
+        warnIfExposedAtEntry();
         return;
       }
 
       ctx.ui.notify(USAGE, "error");
+      warnIfExposedAtEntry();
     },
   });
 
