@@ -88,7 +88,7 @@ The default listener remains on loopback and an ephemeral port. Prefer the expli
 
 ## Current state
 
-The Pi extension starts a dedicated loopback-only Gentle Tower process, then an authenticated gateway with pairing exchange, sessions reads, and bounded read-only SSE. The default listener is loopback-only on an ephemeral port. An encrypted VPN remains the recommended remote deployment; a trusted embedding may instead acknowledge the experimental private-LAN HTTP mode described below. There is no browser UI or static proxy.
+The Pi extension starts a dedicated loopback-only Gentle Tower process, then an authenticated gateway with pairing exchange, sessions reads, and bounded read-only SSE. The default listener is loopback-only on an ephemeral port. An encrypted VPN remains the recommended remote deployment; a trusted embedding may instead acknowledge the experimental private-LAN HTTP mode described below. Browser UI and static proxying are off by default; only the explicit LAN UI flag can expose the dashboard subtree, fully interactively, over the same plain HTTP.
 
 Loading the extension registers:
 
@@ -190,6 +190,22 @@ pi -e /absolute/path/gentle-tower-bridge
 
 All five variables must be present together. `GENTLE_TOWER_BRIDGE_INSECURE_LAN` accepts only `1`; the port must be canonical decimal `1`–`65535`, excluding `80`; authority must exactly equal `<bind host>:<port>`. Empty `GENTLE_TOWER_BRIDGE_ORIGINS` explicitly selects header-auth clients. For a browser client, provide comma-separated exact HTTP(S) origins with no spaces. Invalid or partial configuration prevents the extension from loading and reports only a fixed generic configuration error.
 
+### Dashboard UI over LAN (opt-in)
+
+By default the gateway stays API-only even in LAN mode. To open the Gentle Tower dashboard — the HTML view with floors and rooms that `/gentle:tower` generates — from another device, add `GENTLE_TOWER_BRIDGE_UI=1` to the same all-or-nothing set:
+
+```bash
+GENTLE_TOWER_BRIDGE_INSECURE_LAN=1 \
+GENTLE_TOWER_BRIDGE_BIND_HOST=192.168.1.10 \
+GENTLE_TOWER_BRIDGE_PORT=4124 \
+GENTLE_TOWER_BRIDGE_AUTHORITY=192.168.1.10:4124 \
+GENTLE_TOWER_BRIDGE_ORIGINS= \
+GENTLE_TOWER_BRIDGE_UI=1 \
+pi -e /absolute/path/gentle-tower-bridge
+```
+
+Then open `http://<LAN address>:4124/<capability>/...` — the live capability path announced by the embedded Tower — from the notebook. The dashboard is fully interactive: floors, messages to floors, helper controls and review mode all work through this URL, and every byte travels as plain HTTP that any device on the LAN can intercept, replay or modify. The capability URL is the only gate; it is not a secret channel. The fixed interception warning still appears on start and status. When Tower is not running the proxy answers a generic not-running response and never advertises a dead link. The flag is rejected unless the full insecure-LAN set is present, and it is meaningless without `allowInsecureLanBind`.
+
 Trusted embedders can supply the equivalent object directly:
 
 ```js
@@ -199,6 +215,7 @@ gatewayOptions: {
   allowInsecureLanBind: true,
   authority: "192.168.1.10:4124",
   origins: [],
+  serveTowerUi: true, // optional; adds the dashboard subtree above, API-only stays the default
 }
 ```
 
@@ -228,11 +245,13 @@ Defaults are five-minute pairings, eight-hour sessions, and a combined cap of 1,
 
 The gateway forwards only `GET /api/sessions` and `GET /api/events`, with no query or body and exactly one `Authorization: Bearer <token>` header. `POST /bridge/pair` is a local exchange, not a Tower proxy route. Static assets, other APIs, and other methods are denied. `Last-Event-ID` is unsupported and rejected on the SSE route. Tokens in URLs or cookies never authenticate. Use a fetch/HTTP streaming client capable of setting Authorization; native browser EventSource and UI integration are out of scope. The older `authorizeTowerRequest` policy does not grant additional gateway authority. See [SECURITY.md](SECURITY.md).
 
+**Conditional dashboard exception.** With `serveTowerUi` (environment: `GENTLE_TOWER_BRIDGE_UI=1` alongside the full insecure-LAN set) the gateway additionally forwards only the subtree of the live announced capability path: `GET`, `HEAD` and `POST`, exact client-facing Host, Origin absent or exactly same-origin, bounded request and response bodies, no redirects or upstream error pages, SSE relayed raw under the same operation deadline, and a generic not-running response when Tower is absent. Dot segments and non-canonical paths are denied, hop-by-hop and forwarded headers are stripped, and the bearer API above is unchanged. Without the flag every UI path stays denied, and loopback/VPN modes reject the flag entirely.
+
 ## Standalone gateway core
 
 `src/gateway.mjs` exports `createGateway({ auth, getTarget, authority, origins, ...options })`, returning `{ handler, server, listen, close, invalidateTarget }`. Supply a `DeviceAuth`, a provider returning the dedicated `TowerProcess.getTarget()` announcement, the exact client-facing Host authority (including port if used), and an array of exact permitted origins. Only for loopback + ephemeral port, `authority` may be omitted: `listen()` derives the accepted authority from its own bound address, never from a request Host; before listen, admission fails closed. For non-loopback binds, authority and origins (possibly an explicitly empty array) must be configured. A missing Origin is permitted for header-auth clients; a supplied Origin must match. No forwarded header establishes trust.
 
-`listen()` defaults to `127.0.0.1` and port `0` (ephemeral) and resolves the bound address. For the recommended remote deployment, set `bindHost` to an explicit VPN interface IP and `allowVpnBind: true`; this HTTP core neither provisions TLS nor verifies VPN membership. The separate `allowInsecureLanBind: true` acknowledgement permits only one exact canonical RFC1918 IPv4 address and carries the interception warning above. The two acknowledgements cannot be combined. Both non-loopback modes require explicit authority and origins; wildcard binds remain rejected. Never expose either mode through router port-forwarding or to the public Internet. `listen()` shares one attempt and is idempotent; after full close it rejects. Await `close()` to stop admission, abort active operations and streams, destroy idle/active sockets, and await server/operation cleanup (bounded by `limits.timeoutMs`, rejecting if completion cannot be proven). Repeated/concurrent close shares cleanup. The socket registry is capped by `limits.connections`. Node's `server.close()` alone does not cancel active streams. `invalidateTarget()` cancels current work without disabling the listener. Alternatively provide `subscribeTargetInvalidation(listener)` returning an unsubscribe; the gateway releases it on close.
+`listen()` defaults to `127.0.0.1` and port `0` (ephemeral) and resolves the bound address. For the recommended remote deployment, set `bindHost` to an explicit VPN interface IP and `allowVpnBind: true`; this HTTP core neither provisions TLS nor verifies VPN membership. The separate `allowInsecureLanBind: true` acknowledgement permits only one exact canonical RFC1918 IPv4 address and carries the interception warning above. The two acknowledgements cannot be combined. `serveTowerUi: true` widens the admitted surface to the live capability subtree documented above and is valid only together with `allowInsecureLanBind`; it is off by default, so loopback and VPN reject it. Both non-loopback modes require explicit authority and origins; wildcard binds remain rejected. Never expose either mode through router port-forwarding or to the public Internet. `listen()` shares one attempt and is idempotent; after full close it rejects. Await `close()` to stop admission, abort active operations and streams, destroy idle/active sockets, and await server/operation cleanup (bounded by `limits.timeoutMs`, rejecting if completion cannot be proven). Repeated/concurrent close shares cleanup. The socket registry is capped by `limits.connections`. Node's `server.close()` alone does not cancel active streams. `invalidateTarget()` cancels current work without disabling the listener. Alternatively provide `subscribeTargetInvalidation(listener)` returning an unsubscribe; the gateway releases it on close.
 
 `registerTowerBridge(pi, options)` wires one shared TowerProcess, DeviceAuth and gateway. Inject `towerOptions`, `authOptions`, `gatewayOptions`, or trusted `tower`, `auth`, `gatewayFactory` implementations for testing/embedding. Production defaults need no configuration. To deploy on a VPN, a trusted embedding must supply `gatewayOptions: { bindHost: "<VPN IP>", port: <port>, allowVpnBind: true, authority: "<exact host:port>", origins: ["<exact origin>"] }`. Experimental LAN HTTP uses the exact object or all-or-nothing environment interface documented above. Environment configuration never carries credentials; forwarded headers are never configuration.
 
@@ -240,7 +259,7 @@ Pair with `POST /bridge/pair`, `Content-Type: application/json`, and exactly `{ 
 
 Defaults: 2 KiB request target, 16 KiB headers, 64 header fields, 1 KiB pairing body, 1 MiB buffered upstream body, 10-second operation deadline, 64 connections/active requests, five pairing attempts per actual socket address per 60 seconds, and 1,024 tracked rate-limit addresses. A full rate table denies new addresses rather than evicting live limits. `limits` overrides these named fields: `urlBytes`, `headerBytes`, `headerCount`, `pairBytes` (cannot exceed 1,024), `responseBytes`, `timeoutMs`, `connections`, `pairAttempts`, `rateWindowMs`, `rateAddresses`, `streams` (default 16 simultaneous SSE operations), and `eventBytes` (default 64 KiB per complete event, including delimiters). Every limit must be a positive safe integer.
 
-Tests may inject `now`, `setTimeout`, `clearTimeout` (a coherent clock/scheduler trio), `serverFactory` (Node `http.createServer` signature), and async `transport(url, { method, headers, signal, maxHeaderSize })`. The transport must honor cancellation, must not follow redirects, and returns `{ statusCode, headers, body }` with an async-iterable byte body. Production uses Node HTTP directly with bounded headers, no redirects, and abort cancellation. Sessions responses are buffered and checked before release; only successful status 200 with `application/json` or an `application/*+json` media type is accepted (optional UTF-8 charset only). The body must decode as strict UTF-8 and parse as complete JSON. Capability checks cover raw text and decoded JSON keys/string values, normalizing percent-byte and Unicode escapes for at most four passes; still-decodable escapes beyond that bound are denied as ambiguous. Invalid percent signs elsewhere cannot suppress detection. All upstream response headers are discarded in favor of fixed JSON/security headers.
+Tests may inject `now`, `setTimeout`, `clearTimeout` (a coherent clock/scheduler trio), `serverFactory` (Node `http.createServer` signature), and async `transport(url, { method, headers, body, signal, maxHeaderSize })`. The transport must honor cancellation, must not follow redirects, and returns `{ statusCode, headers, body }` with an async-iterable byte body; `method` and `body` are supplied for dashboard `POST` forwarding. Production uses Node HTTP directly with bounded headers, no redirects, and abort cancellation. Sessions responses are buffered and checked before release; only successful status 200 with `application/json` or an `application/*+json` media type is accepted (optional UTF-8 charset only). The body must decode as strict UTF-8 and parse as complete JSON. Capability checks cover raw text and decoded JSON keys/string values, normalizing percent-byte and Unicode escapes for at most four passes; still-decodable escapes beyond that bound are denied as ambiguous. Invalid percent signs elsewhere cannot suppress detection. All upstream response headers are discarded in favor of fixed JSON/security headers; the dashboard exception keeps only its own filtered, non-redirecting header set.
 
 ### SSE contract
 

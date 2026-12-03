@@ -8,7 +8,7 @@ Gentle Tower Bridge crosses Tower's loopback trust boundary. It must be treated 
 remote browser -> authenticated bridge -> tokenized Tower loopback server
 ```
 
-The remote browser is untrusted. The bridge is trusted with the upstream Tower capability. The upstream capability must never appear in remote URLs, HTML, logs, redirects, or error messages.
+The remote browser is untrusted. The bridge is trusted with the upstream Tower capability. The upstream capability must never appear in remote URLs, HTML, logs, redirects, or error messages. The explicit LAN UI exception below is the sole accepted violation of the first clause: there the capability is the operator-chosen entry URL over plain HTTP.
 
 ## Initial authority
 
@@ -28,6 +28,8 @@ The first stage is read-only and fail-closed:
 | Encoded separators, backslashes, NULs, or dot segments | Deny |
 
 The gateway enforces this narrower policy in `src/gateway.mjs` before any upstream request is created. The unchanged `src/security-policy.mjs` retains the earlier planned read-only surface for compatibility; its static/SSE permissions do not authorize gateway requests.
+
+**Conditional dashboard exception.** `serveTowerUi: true` (environment `GENTLE_TOWER_BRIDGE_UI=1` with the full insecure-LAN set) widens admission to the subtree of the live announced capability path only: `GET`/`HEAD`/`POST`, exact client-facing Host, Origin absent or exactly same-origin, bounded bodies, successful non-redirecting upstream responses only, raw SSE under the same operation deadline, and a generic not-running response. The dashboard is fully interactive — including agent controls — and every request and response is plain HTTP observable on the LAN; the capability URL is the only gate. Without the flag this exception does not exist, and loopback/VPN configurations reject the flag.
 
 ## Local authentication core
 
@@ -77,7 +79,7 @@ Before any remote pilot, explicitly approve the interface IP, port, Host authori
 
 Gate the pilot on synthetic tests, separately authorized installed compatibility, and separately authorized isolated Pi loading. Start with one disposable device, private credential delivery, sessions/events only, and a short operator-chosen acceptance window. Check unauthorized reads, pairing replay, denied actions/static assets, allowed reads, active-stream cancellation on revocation, denial of old credentials and explicit fresh pairing. Stop/shutdown must close the listener and Tower process. Revoke and stop on any unexpected behavior; withdraw firewall permissions and remove persistent registration if abandoning deployment. Never retain bodies/tokens as evidence. A successful LAN experiment does not demonstrate confidentiality or make HTTP safe.
 
-Only after first-device acceptance may the operator approve a second disposable device and a separate bounded window. Check independent authorization and selective revocation, then verify stop/shutdown and closed-port cleanup remotely. Revoke all pilot devices and stop at the end of the window. Full UI, static assets, actions, memory, artifacts and Internet relay are explicitly deferred, not unlocked by a passing pilot.
+Only after first-device acceptance may the operator approve a second disposable device and a separate bounded window. Check independent authorization and selective revocation, then verify stop/shutdown and closed-port cleanup remotely. Revoke all pilot devices and stop at the end of the window. Full UI beyond the opt-in LAN dashboard exception, static assets, actions, memory, artifacts and Internet relay are explicitly deferred, not unlocked by a passing pilot.
 
 ## Deferred authority
 

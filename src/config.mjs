@@ -6,8 +6,11 @@ const NAMES = Object.freeze({
   port: "GENTLE_TOWER_BRIDGE_PORT",
   authority: "GENTLE_TOWER_BRIDGE_AUTHORITY",
   origins: "GENTLE_TOWER_BRIDGE_ORIGINS",
+  ui: "GENTLE_TOWER_BRIDGE_UI",
 });
-const REQUIRED = Object.freeze(Object.values(NAMES));
+// The activation set is the five core variables; the UI flag is optional and
+// only meaningful once that set is complete.
+const REQUIRED = Object.freeze([NAMES.enabled, NAMES.host, NAMES.port, NAMES.authority, NAMES.origins]);
 const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 
 function invalid() {
@@ -16,8 +19,15 @@ function invalid() {
 
 export function bridgeOptionsFromEnv(env = process.env) {
   const present = REQUIRED.filter(name => hasOwn(env, name));
-  if (present.length === 0) return {};
+  const uiPresent = hasOwn(env, NAMES.ui);
+  if (present.length === 0) {
+    // The UI flag never activates anything by itself: it belongs to the
+    // all-or-nothing insecure-LAN configuration.
+    if (uiPresent) invalid();
+    return {};
+  }
   if (present.length !== REQUIRED.length || env[NAMES.enabled] !== "1") invalid();
+  if (uiPresent && env[NAMES.ui] !== "1") invalid();
 
   const bindHost = env[NAMES.host];
   const portText = env[NAMES.port];
@@ -43,5 +53,7 @@ export function bridgeOptionsFromEnv(env = process.env) {
   }
   if (!validOrigins) invalid();
 
-  return { gatewayOptions: { bindHost, port, authority, origins, allowInsecureLanBind: true } };
+  const gatewayOptions = { bindHost, port, authority, origins, allowInsecureLanBind: true };
+  if (uiPresent) gatewayOptions.serveTowerUi = true;
+  return { gatewayOptions };
 }

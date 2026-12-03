@@ -27,8 +27,9 @@ async function invoke(gateway, options = {}) {
   Object.assign(req, { method, url, rawHeaders: ["Host", host, ...headers],
     socket: { remoteAddress: address } });
   let bytes = 0;
-  const res = { headers: {}, setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
-    end(value = "") { this.body = String(value); bytes += Buffer.byteLength(value); this.finished = true; } };
+  const res = { headers: {}, body: "", setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+    write(chunk) { this.body += String(chunk); bytes += Buffer.byteLength(String(chunk)); return true; },
+    end(value = "") { this.body += String(value); bytes += Buffer.byteLength(String(value)); this.finished = true; } };
   await gateway.handler(req, res);
   assert.equal(res.finished, true);
   assert.equal(res.headers["cache-control"], "no-store");
@@ -874,4 +875,111 @@ test("socket ownership cannot exceed connection bound and full close destroys ow
   await gateway.close();
   assert.equal(first.destroyed, true);
   const late = socket(); server.emit("connection", late); assert.equal(late.destroyed, true);
+});
+
+const lanAuthority = "192.168.1.20:8080";
+const capabilityPath = `/${capability}`;
+function uiFixture(options = {}) {
+  const calls = [];
+  const auth = new DeviceAuth();
+  const gateway = createGateway({
+    auth, getTarget: () => target,
+    bindHost: "192.168.1.20", port: 8080, authority: lanAuthority,
+    origins: [], allowInsecureLanBind: true, serveTowerUi: true,
+    transport: async (url, init) => {
+      calls.push({ url: url.toString(), method: init.method, headers: init.headers, body: init.body });
+      return { statusCode: 200, headers: { "content-type": "text/html; charset=utf-8" },
+        body: Readable.from(["<html>dashboard</html>"]) };
+    }, ...options,
+  });
+  return { calls, gateway };
+}
+
+test("LAN UI flag forwards only the live capability subtree", async () => {
+  const { calls, gateway } = uiFixture();
+
+  const page = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(page.statusCode, 200);
+  assert.equal(page.body, "<html>dashboard</html>");
+  assert.equal(page.headers["content-type"], "text/html; charset=utf-8");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].url, `http://127.0.0.1:45678${capabilityPath}/`);
+  assert.equal(calls[0].headers.origin, undefined);
+  assert.equal(calls[0].headers.host, undefined);
+
+  const room = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/rooms/live?view=1` });
+  assert.equal(room.statusCode, 200);
+  assert.equal(calls[1].url, `http://127.0.0.1:45678${capabilityPath}/rooms/live?view=1`);
+
+  const talk = JSON.stringify({ text: "hola" });
+  const post = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: talk,
+    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(talk))],
+  });
+  assert.equal(post.statusCode, 200);
+  assert.equal(calls[2].method, "POST");
+  assert.equal(String(calls[2].body), talk);
+
+  for (const url of ["/", "/index.html", "/api/action", "/api/sessions",
+    `${capabilityPath}X/`, `/other${capabilityPath}/`, `${capabilityPath}/../secret`]) {
+    assertDenied(await invoke(gateway, { host: lanAuthority, url }));
+  }
+  assert.equal(calls.length, 3);
+});
+
+test("capability subtree stays denied without the UI flag", async () => {
+  const { calls, gateway } = uiFixture({ serveTowerUi: false });
+  for (const url of [`${capabilityPath}/`, `${capabilityPath}/rooms/live`, "/", "/index.html"]) {
+    assertDenied(await invoke(gateway, { host: lanAuthority, url }));
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("LAN UI enforces exact Host and same-origin-or-absent Origin", async () => {
+  const { calls, gateway } = uiFixture();
+  assertDenied(await invoke(gateway, { host: "evil.invalid:8080", url: `${capabilityPath}/` }));
+  for (const origin of ["https://evil.invalid", "http://192.168.1.20:8081", "null"]) {
+    assertDenied(await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/`, headers: ["Origin", origin] }));
+  }
+  const sameOrigin = await invoke(gateway, {
+    host: lanAuthority, url: `${capabilityPath}/`, headers: ["Origin", "http://192.168.1.20:8080"],
+  });
+  assert.equal(sameOrigin.statusCode, 200);
+  assert.equal(calls.length, 1);
+});
+
+test("LAN UI reports a generic not-running response without capability", async () => {
+  const { calls, gateway } = uiFixture({ getTarget: () => undefined });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body, '{"error":"Tower not running"}');
+  assert.equal(res.body.includes(capability), false);
+  assert.equal(calls.length, 0);
+});
+
+test("LAN UI streams server-sent events without buffering", async () => {
+  const { gateway } = uiFixture({
+    transport: async () => ({ statusCode: 200, headers: { "content-type": "text/event-stream" },
+      body: Readable.from([Buffer.from("data: one\n\n"), Buffer.from("data: two\n\n")]) }),
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/events` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["content-type"], "text/event-stream");
+  assert.equal(res.body, "data: one\n\ndata: two\n\n");
+});
+
+test("serveTowerUi requires the insecure LAN acknowledgement", () => {
+  assert.throws(() => fixture({ serveTowerUi: true }), /Invalid gateway configuration/);
+  assert.throws(() => fixture({
+    bindHost: "203.0.113.10", port: 8080, authority: "203.0.113.10:8080",
+    origins: [], allowVpnBind: true, serveTowerUi: true,
+  }), /Invalid gateway configuration/);
+});
+
+test("closed gateway denies LAN UI requests", async () => {
+  const { calls, gateway } = uiFixture();
+  await gateway.close();
+  assertDenied(await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` }));
+  assert.equal(calls.length, 0);
 });

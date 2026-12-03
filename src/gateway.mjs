@@ -35,6 +35,7 @@ function configuration(options) {
     const loopback = ["127.0.0.1", "::1"].includes(bindHost);
     const insecureLan = options.allowInsecureLanBind === true;
     const vpn = options.allowVpnBind === true;
+    const serveTowerUi = options.serveTowerUi === true;
     const autoAuthority = authority === undefined && loopback && port === 0;
     const checkedAuthority = autoAuthority ? "127.0.0.1" : authority;
     const url = new URL(`http://${checkedAuthority}`);
@@ -46,6 +47,7 @@ function configuration(options) {
           return !["http:", "https:"].includes(parsed.protocol) || parsed.origin !== origin;
         }) || !isIP(bindHost) || ["0.0.0.0", "[::]", "[::ffff:0:0]"].includes(bindLiteral) ||
         (vpn && insecureLan) ||
+        (serveTowerUi && !insecureLan) ||
         (insecureLan && (loopback || !isPrivateLanIPv4(bindHost) || port === 0 || port === 80 ||
           options.origins === undefined || authority !== `${bindHost}:${port}`)) ||
         (!loopback && !insecureLan && (options.allowVpnBind !== true || options.origins === undefined)) ||
@@ -60,7 +62,7 @@ function configuration(options) {
         typeof (options.now ?? Date.now) !== "function" ||
         typeof (options.setTimeout ?? setTimeout) !== "function" ||
         typeof (options.clearTimeout ?? clearTimeout) !== "function") throw Error();
-    return { authority, origins: new Set(origins), bindHost, port, limits };
+    return { authority, origins: new Set(origins), bindHost, port, limits, serveTowerUi };
   } catch {
     throw new Error("Invalid gateway configuration");
   }
@@ -68,10 +70,19 @@ function configuration(options) {
 
 // No URL parser is used on untrusted request targets: normalization must not turn
 // a rejected spelling (including percent-encoded or dot segments) into authority.
+const API_ROUTES = Object.freeze(["/bridge/pair", "/api/sessions", "/api/events"]);
+// Printable path without whitespace, controls or backslashes. The capability
+// prefix itself is verified against the live target inside the handler.
+const UI_PATH = /^\/[^\x00-\x20\x7f\\]*$/;
+const UI_REQUEST_STRIPPED = /^(host|connection|keep-alive|transfer-encoding|upgrade|te|trailer|proxy-.*|origin|accept-encoding|content-length)$/i;
+const UI_RESPONSE_STRIPPED = /^(connection|keep-alive|transfer-encoding|upgrade|trailer|proxy-.*|access-control-.*|content-encoding)$/i;
+
 function admission(req, config) {
-  const { limits, authority, origins } = config;
-  if (typeof req.url !== "string" || Buffer.byteLength(req.url) > limits.urlBytes ||
-      !["/bridge/pair", "/api/sessions", "/api/events"].includes(req.url)) return null;
+  const { limits, authority, origins, serveTowerUi } = config;
+  if (typeof req.url !== "string" || Buffer.byteLength(req.url) > limits.urlBytes) return null;
+  const apiRoute = API_ROUTES.includes(req.url);
+  const uiCandidate = !apiRoute && serveTowerUi === true && UI_PATH.test(req.url);
+  if (!apiRoute && !uiCandidate) return null;
   if (!Array.isArray(req.rawHeaders) || req.rawHeaders.length % 2 ||
       req.rawHeaders.length / 2 > limits.headerCount) return null;
   const headers = Object.create(null);
@@ -88,11 +99,19 @@ function admission(req, config) {
     headers[lower] = value;
   }
   if (typeof authority !== "string" || bytes > limits.headerBytes || headers.host !== authority ||
-      (headers.origin !== undefined && !origins.has(headers.origin)) ||
       headers["transfer-encoding"] !== undefined || headers.upgrade !== undefined ||
       headers.expect !== undefined || headers["content-encoding"] !== undefined ||
       (headers.connection !== undefined && !/^(?:close|keep-alive)$/i.test(headers.connection)) ||
       (headers["content-length"] !== undefined && !/^(?:0|[1-9][0-9]*)$/.test(headers["content-length"]))) return null;
+  if (uiCandidate) {
+    // Browser navigation carries no Authorization. Origin must be absent or the
+    // exact same-origin HTTP origin of this listener; never the origins list.
+    if (headers.origin !== undefined && headers.origin !== `http://${authority}`) return null;
+    if (!["GET", "HEAD", "POST"].includes(req.method)) return null;
+    if (Number(headers["content-length"] ?? 0) > limits.responseBytes) return null;
+    return { kind: "ui", headers, url: req.url, method: req.method };
+  }
+  if (headers.origin !== undefined && !origins.has(headers.origin)) return null;
   if (req.url === "/bridge/pair") {
     if (req.method !== "POST" || headers["content-type"] !== "application/json" ||
         headers.authorization !== undefined || Number(headers["content-length"] ?? 0) > limits.pairBytes) return null;
@@ -130,9 +149,9 @@ async function collect(source, maxBytes, signal) {
   }
 }
 
-function builtInTransport(url, { headers, signal, maxHeaderSize }) {
+function builtInTransport(url, { headers, signal, maxHeaderSize, method = "GET", body }) {
   return new Promise((resolve, reject) => {
-    const req = http.request(url, { method: "GET", headers, signal, agent: false, maxHeaderSize }, res => {
+    const req = http.request(url, { method, headers, signal, agent: false, maxHeaderSize }, res => {
       // Node consumes HTTP transfer framing. Only its ordinary framing may be
       // removed here; semantic hop-by-hop fields remain forbidden by SSE policy.
       const headers = { ...res.headers };
@@ -141,7 +160,8 @@ function builtInTransport(url, { headers, signal, maxHeaderSize }) {
       resolve({ statusCode: res.statusCode, headers, body: res });
     });
     req.on("error", reject);
-    req.end();
+    if (body !== undefined) req.end(body);
+    else req.end();
   });
 }
 
@@ -311,7 +331,21 @@ async function streamEvents(body, res, target, limit, signal, ensureLive) {
   }
 }
 
-/** Core only: no extension wiring, logs, relay, redirects or UI. */
+// Raw byte relay for the opt-in UI proxy: the dashboard owns its framing.
+// Deadline, abort and connection bounds still apply; unlike the API SSE path
+// no grammar/leak validation runs because the client already presented the
+// capability and the upstream is the loopback Tower it came from.
+async function relayStream(body, res, signal) {
+  const iterator = body[Symbol.asyncIterator]();
+  while (true) {
+    const { value, done } = await cancellable(() => iterator.next(), signal);
+    if (done) { res.end(); return; }
+    if (!(value instanceof Uint8Array)) throw new Error("Invalid transport bytes");
+    if (!res.write(Buffer.from(value))) await drain(res, signal);
+  }
+}
+
+/** Core only: no extension wiring, logs or redirects. */
 export function createGateway(options = {}) {
   const config = configuration(options);
   const { limits } = config;
@@ -399,6 +433,85 @@ export function createGateway(options = {}) {
         securityHeaders(res);
         res.statusCode = 200;
         res.end(JSON.stringify({ token: result.token, sessionId: result.sessionId, expiresAt: result.expiresAt }));
+        return;
+      }
+      if (request.kind === "ui") {
+        const body = await collect(req, limits.responseBytes, controller.signal);
+        if (request.headers["content-length"] !== undefined &&
+            body.length !== Number(request.headers["content-length"])) return deny(res);
+        const targetValue = options.getTarget();
+        if (!targetValue) {
+          securityHeaders(res);
+          res.statusCode = 503;
+          res.end('{"error":"Tower not running"}');
+          return;
+        }
+        const target = parseTowerAnnouncement(JSON.stringify(targetValue));
+        const capability = new URL(target.url).pathname.replace(/\/$/, "");
+        const pathOnly = request.url.split("?")[0];
+        // Only the live capability subtree exists; dot segments are rejected so
+        // URL normalization can never escape it.
+        if (pathOnly !== capability && !pathOnly.startsWith(`${capability}/`)) return deny(res);
+        if (/(^|\/)\.\.?(\/|$)/.test(pathOnly)) return deny(res);
+        const destination = new URL(request.url, target.url);
+        const forward = {};
+        for (const [key, value] of Object.entries(request.headers)) {
+          if (!UI_REQUEST_STRIPPED.test(key)) forward[key] = value;
+        }
+        if (body.length) forward["content-length"] = String(body.length);
+        upstream = await cancellable(() => transport(destination, {
+          method: request.method, headers: forward, body: body.length ? body : undefined,
+          signal: controller.signal, maxHeaderSize: limits.headerBytes,
+        }), controller.signal, value => value?.body?.destroy?.());
+        upstream.body?.on?.("error", abort);
+        upstream.body?.on?.("close", upstreamClose);
+        const ensureDeadline = () => {
+          if (clockTime() >= deadlineAt) abort();
+          checkAbort(controller.signal);
+        };
+        ensureDeadline();
+        const status = upstream.statusCode;
+        // Only successful upstream responses are forwarded: redirects would
+        // carry the loopback upstream origin and error pages may leak internals.
+        if (!Number.isInteger(status) || status < 200 || status >= 300) return deny(res);
+        const entries = Object.entries(upstream.headers);
+        let headerBytes = 0;
+        let contentType;
+        let contentSecurityPolicy;
+        let frameOptions;
+        for (const [key, value] of entries) {
+          const lower = key.toLowerCase();
+          const text = String(value);
+          headerBytes += Buffer.byteLength(key) + Buffer.byteLength(text) + 4;
+          if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /[^\x20-\x7e]/.test(text)) return deny(res);
+          if (lower === "content-encoding" && text.toLowerCase() !== "identity") return deny(res);
+          if (UI_RESPONSE_STRIPPED.test(lower)) continue;
+          if (lower === "content-type") {
+            if (contentType !== undefined || !/^[\x20-\x7e]+$/.test(text) ||
+                !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+\//.test(text)) return deny(res);
+            contentType = text;
+          }
+          if (lower === "content-security-policy") contentSecurityPolicy = text;
+          if (lower === "x-frame-options") frameOptions = text;
+        }
+        if (contentType === undefined || entries.length > limits.headerCount ||
+            headerBytes > limits.headerBytes) return deny(res);
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Referrer-Policy", "no-referrer");
+        res.setHeader("Content-Type", contentType);
+        if (contentSecurityPolicy !== undefined) res.setHeader("Content-Security-Policy", contentSecurityPolicy);
+        res.setHeader("X-Frame-Options", frameOptions ?? "DENY");
+        res.setHeader("Connection", "close");
+        res.statusCode = status;
+        if (/^text\/event-stream\b/i.test(contentType)) {
+          res.flushHeaders?.();
+          await relayStream(upstream.body, res, controller.signal);
+          return;
+        }
+        const responseBody = await collect(upstream.body, limits.responseBytes, controller.signal);
+        ensureDeadline();
+        res.end(responseBody);
         return;
       }
       // Verify that even a synthetic/unframed GET has no body before touching auth.
