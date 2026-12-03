@@ -453,6 +453,9 @@ export function createGateway(options = {}) {
         // URL normalization can never escape it.
         if (pathOnly !== capability && !pathOnly.startsWith(`${capability}/`)) return deny(res);
         if (/(^|\/)\.\.?(\/|$)/.test(pathOnly)) return deny(res);
+        // No encoded separators or double-encoding: an upstream that decodes
+        // before splitting must not be able to reinterpret the subtree suffix.
+        if (/%2e|%2f|%25/i.test(pathOnly)) return deny(res);
         const destination = new URL(request.url, target.url);
         // The WHATWG parser resolves percent-encoded dot segments, so the raw
         // check above is not enough: re-check the normalized destination so no

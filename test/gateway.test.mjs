@@ -987,7 +987,9 @@ test("closed gateway denies LAN UI requests", async () => {
 test("LAN UI denies percent-encoded dot-segment escapes before upstream", async () => {
   const { calls, gateway } = uiFixture();
   for (const url of [`${capabilityPath}/%2e%2e/secret`, `${capabilityPath}/%2E%2E/secret`,
-    `${capabilityPath}/a/%2e%2e/%2e%2e/secret`, `${capabilityPath}/.%2e/secret`]) {
+    `${capabilityPath}/a/%2e%2e/%2e%2e/secret`, `${capabilityPath}/.%2e/secret`,
+    `${capabilityPath}/%2e%2e%2fsecret`, `${capabilityPath}/..%2fsecret`,
+    `${capabilityPath}/%252e%252e/secret`]) {
     assertDenied(await invoke(gateway, { host: lanAuthority, url }));
   }
   assert.equal(calls.length, 0);
