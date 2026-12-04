@@ -96,6 +96,7 @@ Loading the extension registers:
 /tower-bridge status
 /tower-bridge start
 /tower-bridge stop
+/tower-bridge dashboard
 /tower-bridge pair <device-id>
 /tower-bridge devices
 /tower-bridge revoke <device-id>
@@ -204,7 +205,11 @@ GENTLE_TOWER_BRIDGE_UI=1 \
 pi -e /absolute/path/gentle-tower-bridge
 ```
 
-Then open `http://<LAN address>:4124/<capability>/...` — the live capability path announced by the embedded Tower — from the notebook. The dashboard is fully interactive: floors, messages to floors, helper controls and review mode all work through this URL, and every byte travels as plain HTTP that any device on the LAN can intercept, replay or modify. The capability URL is the only gate; it is not a secret channel. The fixed interception warning still appears on start and status. When Tower is not running the proxy answers a generic not-running response and never advertises a dead link. The flag is rejected unless the full insecure-LAN set is present, and it is meaningless without `allowInsecureLanBind`.
+1. Run `/tower-bridge start` in the interactive Pi session on the host.
+2. Run `/tower-bridge dashboard` in that same session. It displays the managed Tower's current LAN link in the local editor, not in a status notification. Copy it privately, then close the editor. Do not run `/gentle:tower` to get this link: it can open a separate loopback dashboard.
+3. Open the link from the notebook. After restarting Tower, repeat step 2 for the new link.
+
+**Treat the link as a credential:** it grants dashboard access, including interactive controls. The link and all traffic use plain HTTP and can be intercepted, replayed, or modified on the LAN. Do not paste the link in chat or logs. Never expose this port to the Internet. The command does not display a link if UI mode is off, Tower or the listener is stopped, or the interactive editor is unavailable.
 
 Trusted embedders can supply the equivalent object directly:
 
