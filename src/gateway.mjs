@@ -74,7 +74,9 @@ const API_ROUTES = Object.freeze(["/bridge/pair", "/api/sessions", "/api/events"
 // Printable path without whitespace, controls or backslashes. The capability
 // prefix itself is verified against the live target inside the handler.
 const UI_PATH = /^\/[^\x00-\x20\x7f\\]*$/;
-const UI_REQUEST_STRIPPED = /^(host|connection|keep-alive|transfer-encoding|upgrade|te|trailer|proxy-.*|forwarded|x-forwarded-.*|via|origin|accept-encoding|content-length)$/i;
+// UI request filter: proxy-forwarding, hop-by-hop, client identity and
+// authorization headers never reach the upstream; this origin's cookies pass through.
+const UI_REQUEST_STRIPPED = /^(host|connection|keep-alive|transfer-encoding|upgrade|te|trailer|proxy-.*|forwarded|x-forwarded-.*|via|origin|accept-encoding|content-length|authorization|x-real-ip|x-client-ip|client-ip)$/i;
 const UI_RESPONSE_STRIPPED = /^(connection|keep-alive|transfer-encoding|upgrade|trailer|proxy-.*|access-control-.*|content-encoding)$/i;
 
 function admission(req, config) {
@@ -530,6 +532,10 @@ export function createGateway(options = {}) {
           return;
         }
         if (/^text\/event-stream\b/i.test(contentType)) {
+          // SSE-ness is known only after the upstream response, so the stream
+          // slot is taken here, matching /api/events limits.streams semantics.
+          if (streams >= limits.streams) return denyUpstream();
+          streams++; streaming = true;
           res.flushHeaders?.();
           await relayStream(upstream.body, res, controller.signal);
           return;

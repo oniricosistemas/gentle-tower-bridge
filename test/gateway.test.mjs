@@ -985,6 +985,53 @@ test("LAN UI streams server-sent events without buffering", async () => {
   assert.equal(res.body, "data: one\n\ndata: two\n\n");
 });
 
+test("LAN UI SSE relays honor the streams limit and release slots on completion", async () => {
+  const bodies = [];
+  const { gateway } = uiFixture({
+    limits: { timeoutMs: 1000 },
+    transport: async () => {
+      const body = source();
+      bodies.push(body);
+      return { statusCode: 200, headers: { "content-type": "text/event-stream" }, body };
+    },
+  });
+  const start = () => {
+    const req = Readable.from([]);
+    Object.assign(req, { method: "GET", url: `${capabilityPath}/events`,
+      rawHeaders: ["Host", lanAuthority], socket: { remoteAddress: "10.0.0.2" } });
+    const res = new EventEmitter();
+    Object.assign(res, { headers: {}, chunks: [], headersSent: false,
+      setHeader(key, value) { this.headers[key.toLowerCase()] = value; },
+      flushHeaders() { this.headersSent = true; },
+      write(value) { this.headersSent = true; this.chunks.push(String(value)); this.body = (this.body ?? "") + String(value); return true; },
+      end(value = "") { if (value) { this.chunks.push(String(value)); this.body = (this.body ?? "") + String(value); } this.finished = true; },
+      destroy() { this.destroyed = true; this.emit("close"); },
+    });
+    return { res, done: gateway.handler(req, res) };
+  };
+  const works = Array.from({ length: 17 }, start);
+  await flush(); await flush();
+  assert.equal(bodies.length, 17);
+  const relayed = works.filter(work => work.res.headersSent);
+  const denied = works.filter(work => !work.res.headersSent);
+  assert.equal(relayed.length, 16);
+  assert.equal(denied.length, 1);
+  await denied[0].done;
+  assertDenied(denied[0].res);
+  const open = bodies.filter(body => !body.destroyed);
+  assert.equal(open.length, 16);
+  assert.equal(bodies.filter(body => body.destroyed).length, 1);
+  for (const body of open) { body.push(Buffer.from("data: tick\n\n")); body.end(); }
+  await Promise.all(relayed.map(work => work.done));
+  for (const work of relayed) assert.equal(work.res.chunks.join(""), "data: tick\n\n");
+  const next = start();
+  await flush();
+  assert.equal(next.res.headersSent, true);
+  bodies[bodies.length - 1].end();
+  await next.done;
+  await gateway.close();
+});
+
 test("serveTowerUi requires the insecure LAN acknowledgement", () => {
   assert.throws(() => fixture({ serveTowerUi: true }), /Invalid gateway configuration/);
   assert.throws(() => fixture({
@@ -1072,6 +1119,25 @@ test("LAN UI strips proxy-forwarding headers and keeps browser cookies", async (
   assert.equal(calls[0].headers.cookie, "session=abc");
 });
 
+test("LAN UI strips client identity and authorization headers while keeping cookies and normal headers", async () => {
+  const { calls, gateway } = uiFixture();
+  const res = await invoke(gateway, {
+    host: lanAuthority, url: `${capabilityPath}/`,
+    headers: ["Authorization", "Bearer attacker-token", "X-Real-IP", "9.9.9.9",
+      "X-Client-IP", "8.8.8.8", "Client-IP", "7.7.7.7",
+      "Cookie", "session=abc", "X-Test", "keep"],
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls.length, 1);
+  const forwarded = calls[0].headers;
+  assert.equal(forwarded.authorization, undefined);
+  assert.equal(forwarded["x-real-ip"], undefined);
+  assert.equal(forwarded["x-client-ip"], undefined);
+  assert.equal(forwarded["client-ip"], undefined);
+  assert.equal(forwarded.cookie, "session=abc");
+  assert.equal(forwarded["x-test"], "keep");
+});
+
 test("LAN UI rejects request bodies on GET and HEAD", async () => {
   const { calls, gateway } = uiFixture();
   for (const method of ["GET", "HEAD"]) {
@@ -1105,4 +1171,29 @@ test("LAN UI forwards bodyless 204/205 and HEAD without Content-Type but still d
     transport: async () => ({ statusCode: 200, headers: {}, body: Readable.from([]) }),
   });
   assertDenied(await invoke(noContentType.gateway, { host: lanAuthority, url: `${capabilityPath}/action` }));
+});
+
+// Pinning test (passes before and after the response-header documentation fix):
+// only Content-Type, Content-Security-Policy and X-Frame-Options are copied from
+// the upstream response; all other upstream response headers are dropped.
+test("LAN UI copies only Content-Type, CSP and X-Frame-Options from upstream responses", async () => {
+  const { gateway } = uiFixture({
+    transport: async () => ({ statusCode: 200,
+      headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'",
+        "x-frame-options": "SAMEORIGIN", "set-cookie": "a=b", etag: '"x"',
+        "content-disposition": "attachment", "last-modified": "Mon, 01 Jan 2024 00:00:00 GMT",
+        "content-length": "999" },
+      body: Readable.from(["<html>dashboard</html>"]) }),
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, "<html>dashboard</html>");
+  assert.equal(res.headers["content-type"], "text/html; charset=utf-8");
+  assert.equal(res.headers["content-security-policy"], "default-src 'none'");
+  assert.equal(res.headers["x-frame-options"], "SAMEORIGIN");
+  assert.equal(res.headers["set-cookie"], undefined);
+  assert.equal(res.headers.etag, undefined);
+  assert.equal(res.headers["content-disposition"], undefined);
+  assert.equal(res.headers["last-modified"], undefined);
+  assert.equal(res.headers["content-length"], undefined);
 });
