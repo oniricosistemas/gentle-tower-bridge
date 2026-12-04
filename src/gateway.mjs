@@ -452,6 +452,8 @@ export function createGateway(options = {}) {
         }
         const target = parseTowerAnnouncement(JSON.stringify(targetValue));
         const capability = new URL(target.url).pathname.replace(/\/$/, "");
+        // A non-root capability prefix is required for the subtree gate to mean anything.
+        if (capability === "" || !capability.startsWith("/")) return deny(res);
         const pathOnly = request.url.split("?")[0];
         // Only the live capability subtree exists; dot segments are rejected so
         // URL normalization can never escape it.
@@ -478,6 +480,7 @@ export function createGateway(options = {}) {
         }), controller.signal, value => value?.body?.destroy?.());
         upstream.body?.on?.("error", abort);
         upstream.body?.on?.("close", upstreamClose);
+        const denyUpstream = () => { upstream?.body?.destroy?.(); return deny(res); };
         const ensureDeadline = () => {
           if (clockTime() >= deadlineAt) abort();
           checkAbort(controller.signal);
@@ -486,7 +489,7 @@ export function createGateway(options = {}) {
         const status = upstream.statusCode;
         // Only successful upstream responses are forwarded: redirects would
         // carry the loopback upstream origin and error pages may leak internals.
-        if (!Number.isInteger(status) || status < 200 || status >= 300) return deny(res);
+        if (!Number.isInteger(status) || status < 200 || status >= 300) return denyUpstream();
         const entries = Object.entries(upstream.headers);
         let headerBytes = 0;
         let contentType;
@@ -496,12 +499,12 @@ export function createGateway(options = {}) {
           const lower = key.toLowerCase();
           const text = String(value);
           headerBytes += Buffer.byteLength(key) + Buffer.byteLength(text) + 4;
-          if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /[^\x20-\x7e]/.test(text)) return deny(res);
-          if (lower === "content-encoding" && text.toLowerCase() !== "identity") return deny(res);
+          if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /[^\x20-\x7e]/.test(text)) return denyUpstream();
+          if (lower === "content-encoding" && text.toLowerCase() !== "identity") return denyUpstream();
           if (UI_RESPONSE_STRIPPED.test(lower)) continue;
           if (lower === "content-type") {
             if (contentType !== undefined || !/^[\x20-\x7e]+$/.test(text) ||
-                !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+\//.test(text)) return deny(res);
+                !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+\//.test(text)) return denyUpstream();
             contentType = text;
           }
           if (lower === "content-security-policy") contentSecurityPolicy = text;
@@ -509,7 +512,7 @@ export function createGateway(options = {}) {
         }
         const bodyless = request.method === "HEAD" || status === 204 || status === 205;
         if ((!bodyless && contentType === undefined) ||
-            entries.length > limits.headerCount || headerBytes > limits.headerBytes) return deny(res);
+            entries.length > limits.headerCount || headerBytes > limits.headerBytes) return denyUpstream();
         if (bodyless) {
           await collect(upstream.body, 0, controller.signal);
           ensureDeadline();

@@ -22,14 +22,14 @@ function fixture(options = {}) {
   return { auth, calls, gateway };
 }
 async function invoke(gateway, options = {}) {
-  const { method = "GET", url = "/api/sessions", headers = [], body = "", address = "10.0.0.2", host = authority } = options;
+  const { method = "GET", url = "/api/sessions", headers = [], body = "", address = "10.0.0.2", host = authority, onEnd } = options;
   const req = Readable.from(body ? [Buffer.from(body)] : []);
   Object.assign(req, { method, url, rawHeaders: ["Host", host, ...headers],
     socket: { remoteAddress: address } });
   let bytes = 0;
   const res = { headers: {}, body: "", setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
     write(chunk) { this.body += String(chunk); bytes += Buffer.byteLength(String(chunk)); return true; },
-    end(value = "") { this.body += String(value); bytes += Buffer.byteLength(String(value)); this.finished = true; } };
+    end(value = "") { onEnd?.(); this.body += String(value); bytes += Buffer.byteLength(String(value)); this.finished = true; } };
   await gateway.handler(req, res);
   assert.equal(res.finished, true);
   assert.equal(res.headers["cache-control"], "no-store");
@@ -928,6 +928,22 @@ test("LAN UI flag forwards only the live capability subtree", async () => {
   assert.equal(calls.length, 3);
 });
 
+// Pinning/tripwire: a root (empty) capability must deny with zero upstream calls.
+// parseTowerAnnouncement rejects root announcements first, so this passes even
+// without the fail-closed guard after `capability` is computed; it pins the
+// observable contract that a root capability can never reach the upstream.
+test("LAN UI denies root-shape capability announcements with zero upstream calls", async () => {
+  for (const url of ["http://127.0.0.1:45678", "http://127.0.0.1:45678/"]) {
+    const { calls, gateway } = uiFixture({
+      getTarget: () => ({ schema: "gentle-shell.tower/v1", host: "127.0.0.1", port: 45678, url }),
+    });
+    for (const path of ["/", `${capabilityPath}/`, "/secret"]) {
+      assertDenied(await invoke(gateway, { host: lanAuthority, url: path }));
+    }
+    assert.equal(calls.length, 0);
+  }
+});
+
 test("capability subtree stays denied without the UI flag", async () => {
   const { calls, gateway } = uiFixture({ serveTowerUi: false });
   for (const url of [`${capabilityPath}/`, `${capabilityPath}/rooms/live`, "/", "/index.html"]) {
@@ -1013,6 +1029,21 @@ test("LAN UI denies non-success upstream responses without leaking them", async 
     assert.equal(res.body.includes("127.0.0.1"), false);
     assert.equal(upstreamCalls.length, 1);
   }
+});
+
+test("LAN UI destroys the upstream body before the client receives a non-success denial", async () => {
+  const body = Readable.from(["upstream body that must not leak"]);
+  const { gateway } = uiFixture({
+    transport: async () => ({ statusCode: 502, headers: { "content-type": "text/plain" }, body }),
+  });
+  let destroyedWhenResponded = null;
+  const res = await invoke(gateway, {
+    host: lanAuthority, url: `${capabilityPath}/`,
+    onEnd: () => { destroyedWhenResponded = body.destroyed; },
+  });
+  assertDenied(res);
+  assert.equal(destroyedWhenResponded, true);
+  assert.equal(body.destroyed, true);
 });
 
 test("LAN UI bounds request bodies by content-length", async () => {
