@@ -109,6 +109,8 @@ function admission(req, config) {
     if (headers.origin !== undefined && headers.origin !== `http://${authority}`) return null;
     if (!["GET", "HEAD", "POST"].includes(req.method)) return null;
     if (Number(headers["content-length"] ?? 0) > limits.responseBytes) return null;
+    // Only POST may carry a body; GET/HEAD framing stays unambiguous.
+    if (req.method !== "POST" && Number(headers["content-length"] ?? 0) !== 0) return null;
     return { kind: "ui", headers, url: req.url, method: req.method };
   }
   if (headers.origin !== undefined && !origins.has(headers.origin)) return null;
@@ -436,7 +438,9 @@ export function createGateway(options = {}) {
         return;
       }
       if (request.kind === "ui") {
-        const body = await collect(req, limits.responseBytes, controller.signal);
+        const body = request.method === "POST"
+          ? await collect(req, limits.responseBytes, controller.signal)
+          : await collect(req, 0, controller.signal);
         if (request.headers["content-length"] !== undefined &&
             body.length !== Number(request.headers["content-length"])) return deny(res);
         const targetValue = options.getTarget();
@@ -453,9 +457,9 @@ export function createGateway(options = {}) {
         // URL normalization can never escape it.
         if (pathOnly !== capability && !pathOnly.startsWith(`${capability}/`)) return deny(res);
         if (/(^|\/)\.\.?(\/|$)/.test(pathOnly)) return deny(res);
-        // No encoded separators or double-encoding: an upstream that decodes
-        // before splitting must not be able to reinterpret the subtree suffix.
-        if (/%2e|%2f|%25/i.test(pathOnly)) return deny(res);
+        // No encoded separators, backslashes or double-encoding: an upstream
+        // that decodes before splitting must not reinterpret the subtree suffix.
+        if (/%2e|%2f|%25|%5c/i.test(pathOnly)) return deny(res);
         const destination = new URL(request.url, target.url);
         // The WHATWG parser resolves percent-encoded dot segments, so the raw
         // check above is not enough: re-check the normalized destination so no
@@ -503,16 +507,25 @@ export function createGateway(options = {}) {
           if (lower === "content-security-policy") contentSecurityPolicy = text;
           if (lower === "x-frame-options") frameOptions = text;
         }
-        if (contentType === undefined || entries.length > limits.headerCount ||
-            headerBytes > limits.headerBytes) return deny(res);
+        const bodyless = request.method === "HEAD" || status === 204 || status === 205;
+        if ((!bodyless && contentType === undefined) ||
+            entries.length > limits.headerCount || headerBytes > limits.headerBytes) return deny(res);
+        if (bodyless) {
+          await collect(upstream.body, 0, controller.signal);
+          ensureDeadline();
+        }
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Referrer-Policy", "no-referrer");
-        res.setHeader("Content-Type", contentType);
+        if (contentType !== undefined) res.setHeader("Content-Type", contentType);
         if (contentSecurityPolicy !== undefined) res.setHeader("Content-Security-Policy", contentSecurityPolicy);
         res.setHeader("X-Frame-Options", frameOptions ?? "DENY");
         res.setHeader("Connection", "close");
         res.statusCode = status;
+        if (bodyless) {
+          res.end();
+          return;
+        }
         if (/^text\/event-stream\b/i.test(contentType)) {
           res.flushHeaders?.();
           await relayStream(upstream.body, res, controller.signal);

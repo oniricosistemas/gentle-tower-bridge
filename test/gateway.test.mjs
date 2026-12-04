@@ -989,7 +989,8 @@ test("LAN UI denies percent-encoded dot-segment escapes before upstream", async 
   for (const url of [`${capabilityPath}/%2e%2e/secret`, `${capabilityPath}/%2E%2E/secret`,
     `${capabilityPath}/a/%2e%2e/%2e%2e/secret`, `${capabilityPath}/.%2e/secret`,
     `${capabilityPath}/%2e%2e%2fsecret`, `${capabilityPath}/..%2fsecret`,
-    `${capabilityPath}/%252e%252e/secret`]) {
+    `${capabilityPath}/%252e%252e/secret`,
+    `${capabilityPath}/asset%5cname`, `${capabilityPath}/asset%5Cname`]) {
     assertDenied(await invoke(gateway, { host: lanAuthority, url }));
   }
   assert.equal(calls.length, 0);
@@ -1038,4 +1039,39 @@ test("LAN UI strips proxy-forwarding headers and keeps browser cookies", async (
   assert.equal(calls[0].headers.forwarded, undefined);
   assert.equal(calls[0].headers.via, undefined);
   assert.equal(calls[0].headers.cookie, "session=abc");
+});
+
+test("LAN UI rejects request bodies on GET and HEAD", async () => {
+  const { calls, gateway } = uiFixture();
+  for (const method of ["GET", "HEAD"]) {
+    const res = await invoke(gateway, {
+      method, host: lanAuthority, url: `${capabilityPath}/`,
+      headers: ["Content-Length", "5"], body: "hello",
+    });
+    assertDenied(res);
+    assertDenied(await invoke(gateway, {
+      method, host: lanAuthority, url: `${capabilityPath}/`, body: "hello",
+    }));
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("LAN UI forwards bodyless 204/205 and HEAD without Content-Type but still denies GET 200 without one", async () => {
+  for (const [method, status, headers] of [
+    ["POST", 204, {}], ["POST", 205, {}], ["HEAD", 200, {}],
+    ["HEAD", 200, { "content-type": "text/event-stream" }],
+  ]) {
+    const { gateway } = uiFixture({
+      transport: async () => ({ statusCode: status, headers, body: Readable.from([]) }),
+    });
+    const res = await invoke(gateway, { method, host: lanAuthority, url: `${capabilityPath}/action` });
+    assert.equal(res.statusCode, status);
+    assert.equal(res.headers["content-type"], headers["content-type"]);
+    assert.equal(res.headers.connection, "close");
+    assert.equal(res.body, "");
+  }
+  const noContentType = uiFixture({
+    transport: async () => ({ statusCode: 200, headers: {}, body: Readable.from([]) }),
+  });
+  assertDenied(await invoke(noContentType.gateway, { host: lanAuthority, url: `${capabilityPath}/action` }));
 });
