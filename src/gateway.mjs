@@ -440,11 +440,6 @@ export function createGateway(options = {}) {
         return;
       }
       if (request.kind === "ui") {
-        const body = request.method === "POST"
-          ? await collect(req, limits.responseBytes, controller.signal)
-          : await collect(req, 0, controller.signal);
-        if (request.headers["content-length"] !== undefined &&
-            body.length !== Number(request.headers["content-length"])) return deny(res);
         const targetValue = options.getTarget();
         if (!targetValue) {
           securityHeaders(res);
@@ -471,6 +466,16 @@ export function createGateway(options = {}) {
         const normalizedPath = destination.pathname.replace(/\/$/, "");
         if (destination.origin !== new URL(target.url).origin ||
             (normalizedPath !== capability && !normalizedPath.startsWith(`${capability}/`))) return deny(res);
+        // Only a request that will actually be forwarded is read: buffering the
+        // body before the Tower/capability checks lets a LAN client pin up to
+        // limits.responseBytes per POST inside limits.connections for a request
+        // that is denied anyway. The content-length mismatch deny must run
+        // after the body is read (it compares body.length).
+        const body = request.method === "POST"
+          ? await collect(req, limits.responseBytes, controller.signal)
+          : await collect(req, 0, controller.signal);
+        if (request.headers["content-length"] !== undefined &&
+            body.length !== Number(request.headers["content-length"])) return deny(res);
         const forward = {};
         for (const [key, value] of Object.entries(request.headers)) {
           if (!UI_REQUEST_STRIPPED.test(key)) forward[key] = value;

@@ -974,6 +974,32 @@ test("LAN UI reports a generic not-running response without capability", async (
   assert.equal(calls.length, 0);
 });
 
+// Memory-bound regression: a denied POST must not buffer its body (up to
+// limits.responseBytes) before the Tower/capability checks deny it. The req is
+// built inline so the test can observe that the stream was never consumed.
+test("LAN UI deny paths leave the request body unread", async () => {
+  const payload = "payload that must not be read";
+  for (const [options, url, expect] of [
+    [{ getTarget: () => null }, `${capabilityPath}/action`, res => {
+      assert.equal(res.statusCode, 503);
+      assert.equal(res.body, '{"error":"Tower not running"}');
+    }],
+    [{}, `/other${capabilityPath}/action`, res => assertDenied(res)],
+  ]) {
+    const { calls, gateway } = uiFixture(options);
+    const req = Readable.from([Buffer.from(payload)]);
+    Object.assign(req, { method: "POST", url,
+      rawHeaders: ["Host", lanAuthority, "Content-Length", String(Buffer.byteLength(payload))],
+      socket: { remoteAddress: "10.0.0.2" } });
+    const res = { headers: {}, body: "", setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+      end(value = "") { this.body += String(value); this.finished = true; } };
+    await gateway.handler(req, res);
+    expect(res);
+    assert.equal(req.readableEnded, false, "deny path must not consume the request body");
+    assert.equal(calls.length, 0);
+  }
+});
+
 test("LAN UI streams server-sent events without buffering", async () => {
   const { gateway } = uiFixture({
     transport: async () => ({ statusCode: 200, headers: { "content-type": "text/event-stream" },
