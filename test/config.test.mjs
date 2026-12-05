@@ -76,6 +76,26 @@ test("malformed origin values keep the exact fixed configuration error", () => {
   }), { message: "Invalid Tower Bridge environment configuration" });
 });
 
+test("UI flag maps to an explicit gateway option without changing the API-only default", () => {
+  assert.equal(bridgeOptionsFromEnv(exact).gatewayOptions.serveTowerUi, undefined);
+  assert.equal(
+    bridgeOptionsFromEnv({ ...exact, GENTLE_TOWER_BRIDGE_UI: "1" }).gatewayOptions.serveTowerUi,
+    true,
+  );
+});
+
+test("UI flag is rejected alone or with a value other than 1", () => {
+  for (const env of [
+    { GENTLE_TOWER_BRIDGE_UI: "1" },
+    { ...exact, GENTLE_TOWER_BRIDGE_UI: "0" },
+    { ...exact, GENTLE_TOWER_BRIDGE_UI: "true" },
+  ]) {
+    assert.throws(() => bridgeOptionsFromEnv(env), {
+      message: "Invalid Tower Bridge environment configuration",
+    });
+  }
+});
+
 test("insecure LAN environment is all-or-nothing, canonical and secret-free on failure", () => {
   const invalid = [
     { ...exact, GENTLE_TOWER_BRIDGE_INSECURE_LAN: "0" },
