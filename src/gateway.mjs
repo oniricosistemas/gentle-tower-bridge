@@ -519,6 +519,20 @@ export function createGateway(options = {}) {
           await collect(upstream.body, 0, controller.signal);
           ensureDeadline();
         }
+        // Validation phase: resolve the body and reserve the stream slot before
+        // the first res.setHeader/res.statusCode, so every fallible step can
+        // still respond over an untouched ServerResponse.
+        const sse = !bodyless && /^text\/event-stream\b/i.test(contentType);
+        let responseBody;
+        if (sse) {
+          // SSE-ness is known only after the upstream response, so the stream
+          // slot is taken here, matching /api/events limits.streams semantics.
+          if (streams >= limits.streams) return denyUpstream();
+          streams++; streaming = true;
+        } else if (!bodyless) {
+          responseBody = await collect(upstream.body, limits.responseBytes, controller.signal);
+          ensureDeadline();
+        }
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Referrer-Policy", "no-referrer");
@@ -531,17 +545,11 @@ export function createGateway(options = {}) {
           res.end();
           return;
         }
-        if (/^text\/event-stream\b/i.test(contentType)) {
-          // SSE-ness is known only after the upstream response, so the stream
-          // slot is taken here, matching /api/events limits.streams semantics.
-          if (streams >= limits.streams) return denyUpstream();
-          streams++; streaming = true;
+        if (sse) {
           res.flushHeaders?.();
           await relayStream(upstream.body, res, controller.signal);
           return;
         }
-        const responseBody = await collect(upstream.body, limits.responseBytes, controller.signal);
-        ensureDeadline();
         res.end(responseBody);
         return;
       }

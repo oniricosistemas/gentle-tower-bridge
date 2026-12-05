@@ -1212,3 +1212,82 @@ test("LAN UI copies only Content-Type, CSP and X-Frame-Options from upstream res
   assert.equal(res.headers["last-modified"], undefined);
   assert.equal(res.headers["content-length"], undefined);
 });
+
+// Pinning tests for the UI response-phase ordering fix (NOT RED: both pass
+// before and after the change). Before it, the UI response phase wrote
+// upstream-derived headers and a 2xx statusCode before validating the buffered
+// body and reserving the SSE stream slot; deny() -> securityHeaders() overwrote
+// every header name it set before res.end(), so the observable denial was
+// already the standard one. These pins keep that observable contract while the
+// fix moves all fallible validation before the first res.setHeader/res.statusCode.
+const denialHeaders = {
+  "cache-control": "no-store",
+  "content-type": "application/json",
+  "x-content-type-options": "nosniff",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+  "connection": "close",
+};
+
+test("LAN UI buffered body over responseBytes yields only the standard denial", async t => {
+  const { gateway } = uiFixture({
+    limits: { responseBytes: 64 },
+    transport: async () => ({ statusCode: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      body: Readable.from(["<html>" + "x".repeat(128) + "</html>"]) }),
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  t.diagnostic(`denial response headers: ${JSON.stringify(res.headers)}`);
+  assert.equal(res.statusCode, 400);
+  assert.deepEqual(res.headers, denialHeaders);
+  assert.equal(res.headers["content-type"], "application/json");
+  assert.equal(res.body, '{"error":"Request denied"}');
+  assert.equal(res.body.includes("<html>"), false);
+});
+
+test("LAN UI SSE stream-cap denial is the standard 400 while the first relay keeps streaming", async () => {
+  const bodies = [];
+  const { gateway } = uiFixture({
+    limits: { streams: 1, timeoutMs: 1000 },
+    transport: async () => {
+      const body = source();
+      bodies.push(body);
+      return { statusCode: 200, headers: { "content-type": "text/event-stream" }, body };
+    },
+  });
+  const start = () => {
+    const req = Readable.from([]);
+    Object.assign(req, { method: "GET", url: `${capabilityPath}/events`,
+      rawHeaders: ["Host", lanAuthority], socket: { remoteAddress: "10.0.0.2" } });
+    const res = new EventEmitter();
+    Object.assign(res, { headers: {}, chunks: [], headersSent: false,
+      setHeader(key, value) { this.headers[key.toLowerCase()] = value; },
+      flushHeaders() { this.headersSent = true; },
+      write(value) { this.headersSent = true; this.chunks.push(String(value));
+        this.body = (this.body ?? "") + String(value); return true; },
+      end(value = "") { if (value) { this.chunks.push(String(value));
+        this.body = (this.body ?? "") + String(value); } this.finished = true; },
+      destroy() { this.destroyed = true; this.emit("close"); },
+    });
+    return { res, done: gateway.handler(req, res) };
+  };
+  const first = start();
+  await flush(); await flush();
+  assert.equal(first.res.headersSent, true);
+  const second = start();
+  await second.done;
+  assert.equal(second.res.statusCode, 400);
+  assert.deepEqual(second.res.headers, denialHeaders);
+  assert.equal(second.res.body, '{"error":"Request denied"}');
+  assert.equal(second.res.headersSent, false);
+  assert.equal(bodies[1].destroyed, true);
+  assert.equal(first.res.destroyed, undefined);
+  assert.equal(first.res.finished, undefined);
+  bodies[0].push(Buffer.from("data: tick\n\n"));
+  bodies[0].end();
+  await first.done;
+  assert.equal(first.res.chunks.join(""), "data: tick\n\n");
+  assert.equal(first.res.finished, true);
+  await gateway.close();
+});
