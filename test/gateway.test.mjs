@@ -1125,6 +1125,11 @@ test("LAN UI strips client identity and authorization headers while keeping cook
     host: lanAuthority, url: `${capabilityPath}/`,
     headers: ["Authorization", "Bearer attacker-token", "X-Real-IP", "9.9.9.9",
       "X-Client-IP", "8.8.8.8", "Client-IP", "7.7.7.7",
+      "True-Client-IP", "203.0.113.7", "X-Cluster-Client-IP", "198.51.100.9",
+      "Cf-Connecting-Ip", "203.0.113.11", "Fastly-Client-IP", "203.0.113.13",
+      "X-Original-Forwarded-For", "203.0.113.12", "X-Remote-Addr", "203.0.113.14",
+      "X-Remote-IP", "203.0.113.15", "Wl-Proxy-Client-IP", "203.0.113.17",
+      "Cf-Pseudo-IPv4", "203.0.113.18", "Client-IP-Version", "IPv4",
       "Cookie", "session=abc", "X-Test", "keep"],
   });
   assert.equal(res.statusCode, 200);
@@ -1134,6 +1139,16 @@ test("LAN UI strips client identity and authorization headers while keeping cook
   assert.equal(forwarded["x-real-ip"], undefined);
   assert.equal(forwarded["x-client-ip"], undefined);
   assert.equal(forwarded["client-ip"], undefined);
+  assert.equal(forwarded["true-client-ip"], undefined);
+  assert.equal(forwarded["x-cluster-client-ip"], undefined);
+  assert.equal(forwarded["cf-connecting-ip"], undefined);
+  assert.equal(forwarded["fastly-client-ip"], undefined);
+  assert.equal(forwarded["x-original-forwarded-for"], undefined);
+  assert.equal(forwarded["x-remote-addr"], undefined);
+  assert.equal(forwarded["x-remote-ip"], undefined);
+  assert.equal(forwarded["wl-proxy-client-ip"], undefined);
+  assert.equal(forwarded["cf-pseudo-ipv4"], undefined);
+  assert.equal(forwarded["client-ip-version"], undefined);
   assert.equal(forwarded.cookie, "session=abc");
   assert.equal(forwarded["x-test"], "keep");
 });

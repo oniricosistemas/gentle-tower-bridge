@@ -76,7 +76,7 @@ const API_ROUTES = Object.freeze(["/bridge/pair", "/api/sessions", "/api/events"
 const UI_PATH = /^\/[^\x00-\x20\x7f\\]*$/;
 // UI request filter: proxy-forwarding, hop-by-hop, client identity and
 // authorization headers never reach the upstream; this origin's cookies pass through.
-const UI_REQUEST_STRIPPED = /^(host|connection|keep-alive|transfer-encoding|upgrade|te|trailer|proxy-.*|forwarded|x-forwarded-.*|via|origin|accept-encoding|content-length|authorization|x-real-ip|x-client-ip|client-ip)$/i;
+const UI_REQUEST_STRIPPED = /^(host|connection|keep-alive|transfer-encoding|upgrade|te|trailer|proxy-.*|forwarded|x-forwarded-.*|via|origin|accept-encoding|content-length|authorization|x-real-ip|.*client-ip|cf-connecting-ip|cf-pseudo-ipv4|client-ip-version|x-original-forwarded-for|x-remote-addr|x-remote-ip)$/i;
 const UI_RESPONSE_STRIPPED = /^(connection|keep-alive|transfer-encoding|upgrade|trailer|proxy-.*|access-control-.*|content-encoding)$/i;
 
 function admission(req, config) {
