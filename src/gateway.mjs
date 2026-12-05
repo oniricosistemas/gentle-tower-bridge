@@ -78,6 +78,19 @@ const UI_PATH = /^\/[^\x00-\x20\x7f\\]*$/;
 // authorization headers never reach the upstream; this origin's cookies pass through.
 const UI_REQUEST_STRIPPED = /^(host|connection|keep-alive|transfer-encoding|upgrade|te|trailer|proxy-.*|forwarded|x-forwarded-.*|via|origin|accept-encoding|content-length|authorization|x-real-ip|.*client-ip|cf-connecting-ip|cf-pseudo-ipv4|client-ip-version|x-original-forwarded-for|x-remote-addr|x-remote-ip)$/i;
 const UI_RESPONSE_STRIPPED = /^(connection|keep-alive|transfer-encoding|upgrade|trailer|proxy-.*|access-control-.*|content-encoding)$/i;
+// This is the exact policy the real Gentle Tower serves on its dashboard index
+// and assets (browser-proven working), applied ONLY when the upstream omits CSP.
+// It is deliberately NOT `default-src 'none'` because that would break the
+// dashboard's scripts/styles if it ever applied.
+const UI_FALLBACK_CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+// Not-running shape gate: without the live target there is no capability to
+// compare against, so shape is the only signal that this could be the
+// dashboard's own URL; S5 requires the real dashboard URL to get the
+// not-running response when Tower is down. Every other path is denied exactly
+// as with Tower up, closing a liveness oracle for unshaped probes. Residual
+// (accepted): a shaped probe still distinguishes 503/400 — without the target
+// a fake capability is indistinguishable from a real one.
+const UI_CAPABILITY_SHAPE = /^\/[A-Za-z0-9_-]{20,}(\/|$)/;
 
 function admission(req, config) {
   const { limits, authority, origins, serveTowerUi } = config;
@@ -442,6 +455,9 @@ export function createGateway(options = {}) {
       if (request.kind === "ui") {
         const targetValue = options.getTarget();
         if (!targetValue) {
+          // Shape-gated before parseTowerAnnouncement (which needs the target):
+          // only a capability-shaped path can be the dashboard's own URL.
+          if (!UI_CAPABILITY_SHAPE.test(request.url.split("?")[0])) return deny(res);
           securityHeaders(res);
           res.statusCode = 503;
           res.end('{"error":"Tower not running"}');
@@ -542,7 +558,7 @@ export function createGateway(options = {}) {
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Referrer-Policy", "no-referrer");
         if (contentType !== undefined) res.setHeader("Content-Type", contentType);
-        if (contentSecurityPolicy !== undefined) res.setHeader("Content-Security-Policy", contentSecurityPolicy);
+        res.setHeader("Content-Security-Policy", contentSecurityPolicy ?? UI_FALLBACK_CSP);
         res.setHeader("X-Frame-Options", frameOptions ?? "DENY");
         res.setHeader("Connection", "close");
         res.statusCode = status;

@@ -974,6 +974,26 @@ test("LAN UI reports a generic not-running response without capability", async (
   assert.equal(calls.length, 0);
 });
 
+// When Tower is absent (no live target) only a capability-shaped path may get
+// the not-running 503; every other path is denied exactly as with Tower up, so
+// unshaped probes cannot use the difference as a liveness oracle. The shaped
+// 503 below is pinning (passes before and after; the real dashboard URL must
+// keep getting it); the unshaped 400 is the behavior change (before the shape
+// gate it returned 503).
+test("LAN UI not-running response is limited to capability-shaped paths", async () => {
+  const { calls, gateway } = uiFixture({ getTarget: () => null });
+  const denied = await invoke(gateway, { host: lanAuthority, url: "/anything" });
+  assert.equal(denied.statusCode, 400);
+  assert.deepEqual(denied.headers, denialHeaders);
+  assert.equal(denied.body, '{"error":"Request denied"}');
+  assert.equal(denied.bytes, Buffer.byteLength('{"error":"Request denied"}'));
+  const shaped = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(shaped.statusCode, 503);
+  assert.equal(shaped.body, '{"error":"Tower not running"}');
+  assert.equal(shaped.body.includes(capability), false);
+  assert.equal(calls.length, 0);
+});
+
 // Memory-bound regression: a denied POST must not buffer its body (up to
 // limits.responseBytes) before the Tower/capability checks deny it. The req is
 // built inline so the test can observe that the stream was never consumed.
@@ -1237,6 +1257,34 @@ test("LAN UI copies only Content-Type, CSP and X-Frame-Options from upstream res
   assert.equal(res.headers["content-disposition"], undefined);
   assert.equal(res.headers["last-modified"], undefined);
   assert.equal(res.headers["content-length"], undefined);
+});
+
+// When the upstream HTML response omits Content-Security-Policy the gateway
+// serves the dashboard's own proven policy instead of forwarding a response
+// with no CSP. The value (UI_FALLBACK_CSP in src/gateway.mjs) is pinned
+// literally here; an upstream CSP is still copied verbatim (pinned above).
+test("LAN UI serves the dashboard's proven CSP when the upstream omits it", async () => {
+  const dashboardCsp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+  const { calls, gateway } = uiFixture(); // default upstream: text/html, no CSP header
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, "<html>dashboard</html>");
+  assert.equal(res.headers["content-security-policy"], dashboardCsp);
+  assert.equal(calls.length, 1);
+});
+
+// Scope pin: the fallback is applied unconditionally (`?? UI_FALLBACK_CSP`),
+// not only to HTML — a non-HTML UI response whose upstream omits CSP gets the
+// dashboard policy too. CSP on non-HTML is inert (nosniff + frame-ancestors).
+test("LAN UI serves the fallback CSP for non-HTML upstream responses too", async () => {
+  const dashboardCsp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
+  const { gateway } = uiFixture({
+    transport: async () => ({ statusCode: 200, headers: { "content-type": "application/json" },
+      body: Readable.from(['{"ok":true}']) }),
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["content-security-policy"], dashboardCsp);
 });
 
 // Pinning tests for the UI response-phase ordering fix (NOT RED: both pass
