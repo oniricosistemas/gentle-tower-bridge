@@ -514,14 +514,22 @@ export function createGateway(options = {}) {
         // carry the loopback upstream origin and error pages may leak internals.
         if (!Number.isInteger(status) || status < 200 || status >= 300) return denyUpstream();
         const entries = Object.entries(upstream.headers);
-        let headerBytes = 0;
+        // headerCount/headerBytes bound only the upstream headers actually
+        // forwarded to the client (the three copied fields below). Validation
+        // above still runs over EVERY upstream header; the gateway's own fixed
+        // response headers (Cache-Control, nosniff, etc.) are constant and not
+        // counted. Total received header bytes remain bounded by the
+        // transport's maxHeaderSize (limits.headerBytes passed to transport),
+        // so dropping discarded headers from the accounting does not unbound
+        // the gateway's work.
+        let forwardedCount = 0;
+        let forwardedHeaderBytes = 0;
         let contentType;
         let contentSecurityPolicy;
         let frameOptions;
         for (const [key, value] of entries) {
           const lower = key.toLowerCase();
           const text = String(value);
-          headerBytes += Buffer.byteLength(key) + Buffer.byteLength(text) + 4;
           if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /[^\x20-\x7e]/.test(text)) return denyUpstream();
           if (lower === "content-encoding" && text.toLowerCase() !== "identity") return denyUpstream();
           if (UI_RESPONSE_STRIPPED.test(lower)) continue;
@@ -529,13 +537,16 @@ export function createGateway(options = {}) {
             if (contentType !== undefined || !/^[\x20-\x7e]+$/.test(text) ||
                 !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+\//.test(text)) return denyUpstream();
             contentType = text;
-          }
-          if (lower === "content-security-policy") contentSecurityPolicy = text;
-          if (lower === "x-frame-options") frameOptions = text;
+          } else if (lower === "content-security-policy") contentSecurityPolicy = text;
+          else if (lower === "x-frame-options") frameOptions = text;
+          else continue;
+          // Only copied headers count toward the client-facing bounds.
+          forwardedCount++;
+          forwardedHeaderBytes += Buffer.byteLength(key) + Buffer.byteLength(text) + 4;
         }
         const bodyless = request.method === "HEAD" || status === 204 || status === 205;
         if ((!bodyless && contentType === undefined) ||
-            entries.length > limits.headerCount || headerBytes > limits.headerBytes) return denyUpstream();
+            forwardedCount > limits.headerCount || forwardedHeaderBytes > limits.headerBytes) return denyUpstream();
         if (bodyless) {
           await collect(upstream.body, 0, controller.signal);
           ensureDeadline();

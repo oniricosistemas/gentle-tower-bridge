@@ -1298,6 +1298,79 @@ test("LAN UI copies only Content-Type, CSP and X-Frame-Options from upstream res
   assert.equal(res.headers["content-length"], undefined);
 });
 
+// RED (behavior change): for the dashboard exception, headerCount/headerBytes
+// bound only the upstream headers actually forwarded to the client
+// (Content-Type, CSP, X-Frame-Options). Every upstream header is still
+// validated, but validated-and-discarded headers no longer consume the
+// client-facing bounds. Pre-fix, entries.length counts them all: 100 small
+// discarded headers trip headerCount (64) and the response is falsely denied.
+// Post-fix: 200 with the body intact and none of the discarded headers copied.
+// The gateway's own fixed response headers are constant and not counted; total
+// received header bytes remain bounded by the transport's maxHeaderSize
+// (limits.headerBytes passed to transport), so discarding these headers from
+// the accounting does not unbound the gateway's work.
+test("LAN UI headerCount bounds only the upstream headers forwarded to the client", async () => {
+  const discarded = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`x-foo-${i}`, "v"]));
+  const upstreamCalls = [];
+  const { gateway } = uiFixture({
+    transport: async () => { upstreamCalls.push(1); return { statusCode: 200,
+      headers: { "content-type": "text/html; charset=utf-8", ...discarded },
+      body: Readable.from(["<html>dashboard</html>"]) }; },
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, "<html>dashboard</html>");
+  assert.deepEqual(Object.keys(res.headers).sort(), ["cache-control", "connection",
+    "content-security-policy", "content-type", "referrer-policy",
+    "x-content-type-options", "x-frame-options"]);
+  for (const key of Object.keys(discarded)) assert.equal(res.headers[key], undefined);
+  assert.equal(upstreamCalls.length, 1);
+});
+
+// RED (behavior change), same fix, byte bound isolated: 51 total headers stay
+// under headerCount, so pre-fix the denial is headerBytes alone (discarded
+// headers put the total over limits.headerBytes = 64) while the single
+// forwarded header (content-type) fits well within it. Post-fix: 200.
+test("LAN UI headerBytes bounds only the forwarded upstream bytes", async () => {
+  const discarded = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`x-foo-${i}`, "v"]));
+  const upstreamCalls = [];
+  const { gateway } = uiFixture({
+    limits: { headerBytes: 64 },
+    transport: async () => { upstreamCalls.push(1); return { statusCode: 200,
+      headers: { "content-type": "text/html", ...discarded },
+      body: Readable.from(["<html>dashboard</html>"]) }; },
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, "<html>dashboard</html>");
+  assert.equal(res.headers["content-type"], "text/html");
+  for (const key of Object.keys(discarded)) assert.equal(res.headers[key], undefined);
+  assert.equal(upstreamCalls.length, 1);
+});
+
+// Pinning (passes before and after the forwarded-header accounting fix): the
+// per-header validation still runs over EVERY upstream header — including
+// headers that are never forwarded — so an invalid discarded header name or
+// value, a duplicate Content-Type, and non-identity Content-Encoding still
+// deny 400. (Missing Content-Type on a non-bodyless response is pinned in the
+// bodyless test above.)
+test("LAN UI validates every upstream header even when it is not forwarded", async () => {
+  for (const headers of [
+    { "content-type": "text/html", "x-bad": "\x7f" },
+    { "content-type": "text/html", "bad name": "v" },
+    { "content-type": "text/html", "Content-Type": "text/html" },
+    { "content-type": "text/html", "content-encoding": "gzip" },
+  ]) {
+    const upstreamCalls = [];
+    const { gateway } = uiFixture({
+      transport: async () => { upstreamCalls.push(1); return { statusCode: 200, headers,
+        body: Readable.from(["<html>dashboard</html>"]) }; },
+    });
+    assertDenied(await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` }));
+    assert.equal(upstreamCalls.length, 1);
+  }
+});
+
 // When the upstream HTML response omits Content-Security-Policy the gateway
 // serves the dashboard's own proven policy instead of forwarding a response
 // with no CSP. The value (UI_FALLBACK_CSP in src/gateway.mjs) is pinned
