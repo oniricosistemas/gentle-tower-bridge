@@ -995,7 +995,7 @@ test("LAN UI not-running response is limited to capability-shaped paths", async 
 });
 
 // Memory-bound regression: a denied POST must not buffer its body (up to
-// limits.responseBytes) before the Tower/capability checks deny it. The req is
+// limits.requestBytes) before the Tower/capability checks deny it. The req is
 // built inline so the test can observe that the stream was never consumed.
 test("LAN UI deny paths leave the request body unread", async () => {
   const payload = "payload that must not be read";
@@ -1018,6 +1018,45 @@ test("LAN UI deny paths leave the request body unread", async () => {
     assert.equal(req.readableEnded, false, "deny path must not consume the request body");
     assert.equal(calls.length, 0);
   }
+});
+
+// RED (behavior change): limits.requestBytes is the dedicated dashboard
+// upload bound. Pre-fix, createGateway({ limits: { requestBytes: 64 } }) throws
+// "Invalid gateway configuration" (requestBytes is an unknown limit key), so
+// this test fails before the fix. After it, a declared Content-Length between
+// requestBytes and the default responseBytes is denied at admission with zero
+// upstream calls, while a body at the requestBytes boundary still forwards.
+test("LAN UI POST bodies are bounded by requestBytes independently of responseBytes", async () => {
+  const { calls, gateway } = uiFixture({ limits: { requestBytes: 64 } });
+  const over = "x".repeat(100);
+  const denied = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: over,
+    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(over))],
+  });
+  assertDenied(denied);
+  assert.equal(calls.length, 0);
+  const atLimit = "y".repeat(64);
+  const forwarded = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: atLimit,
+    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(atLimit))],
+  });
+  assert.equal(forwarded.statusCode, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(String(calls[0].body), atLimit);
+});
+
+// Pinning (passes pre-fix via limits.responseBytes and post-fix via
+// limits.requestBytes, both 1 MiB by default): an oversized dashboard upload
+// keeps being denied at admission with default limits.
+test("LAN UI POST over the default 1 MiB request bound is denied", async () => {
+  const { calls, gateway } = uiFixture();
+  const over = "x".repeat(1024 * 1024 + 1);
+  const denied = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: over,
+    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(over))],
+  });
+  assertDenied(denied);
+  assert.equal(calls.length, 0);
 });
 
 test("LAN UI streams server-sent events without buffering", async () => {

@@ -7,7 +7,7 @@ import { isPrivateLanIPv4 } from "./network.mjs";
 const ERROR_BODY = '{"error":"Request denied"}';
 const DEFAULT_LIMITS = Object.freeze({
   urlBytes: 2048, headerBytes: 16384, headerCount: 64, pairBytes: 1024,
-  responseBytes: 1024 * 1024, pairAttempts: 5, rateAddresses: 1024,
+  responseBytes: 1024 * 1024, requestBytes: 1024 * 1024, pairAttempts: 5, rateAddresses: 1024,
   rateWindowMs: 60_000, timeoutMs: 10_000, connections: 64,
   streams: 16, eventBytes: 64 * 1024,
 });
@@ -123,7 +123,7 @@ function admission(req, config) {
     // exact same-origin HTTP origin of this listener; never the origins list.
     if (headers.origin !== undefined && headers.origin !== `http://${authority}`) return null;
     if (!["GET", "HEAD", "POST"].includes(req.method)) return null;
-    if (Number(headers["content-length"] ?? 0) > limits.responseBytes) return null;
+    if (Number(headers["content-length"] ?? 0) > limits.requestBytes) return null;
     // Only POST may carry a body; GET/HEAD framing stays unambiguous.
     if (req.method !== "POST" && Number(headers["content-length"] ?? 0) !== 0) return null;
     return { kind: "ui", headers, url: req.url, method: req.method };
@@ -484,11 +484,11 @@ export function createGateway(options = {}) {
             (normalizedPath !== capability && !normalizedPath.startsWith(`${capability}/`))) return deny(res);
         // Only a request that will actually be forwarded is read: buffering the
         // body before the Tower/capability checks lets a LAN client pin up to
-        // limits.responseBytes per POST inside limits.connections for a request
+        // limits.requestBytes per POST inside limits.connections for a request
         // that is denied anyway. The content-length mismatch deny must run
         // after the body is read (it compares body.length).
         const body = request.method === "POST"
-          ? await collect(req, limits.responseBytes, controller.signal)
+          ? await collect(req, limits.requestBytes, controller.signal)
           : await collect(req, 0, controller.signal);
         if (request.headers["content-length"] !== undefined &&
             body.length !== Number(request.headers["content-length"])) return deny(res);
