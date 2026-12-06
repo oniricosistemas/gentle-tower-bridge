@@ -1,8 +1,8 @@
-import { TowerProcess } from "./tower-process.mjs";
+import { parseTowerAnnouncement, TowerProcess } from "./tower-process.mjs";
 import { DeviceAuth } from "./device-auth.mjs";
 import { createGateway } from "./gateway.mjs";
 
-const USAGE = "Usage: /tower-bridge [start|stop|status|pair <device-id>|devices|revoke <device-id>]";
+const USAGE = "Usage: /tower-bridge [start|stop|status|dashboard|pair <device-id>|devices|revoke <device-id>]";
 const INSECURE_LAN_WARNING = "EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.";
 
 function location(target) {
@@ -14,6 +14,8 @@ export function registerTowerBridge(pi, options = {}) {
   const auth = options.auth ?? new DeviceAuth(options.authOptions);
   const gatewayFactory = options.gatewayFactory ?? createGateway;
   const insecureLan = options.gatewayOptions?.allowInsecureLanBind === true;
+  const serveTowerUi = insecureLan && options.gatewayOptions?.serveTowerUi === true;
+  const dashboardAuthority = options.gatewayOptions?.authority;
   let gateway, address, starting, stopping;
   let generation = 0;
   const gatewayLocation = () => address ? ` Gateway on ${address.address.includes(":") ? `[${address.address}]` : address.address}:${address.port}.` : "";
@@ -77,7 +79,7 @@ export function registerTowerBridge(pi, options = {}) {
   }
 
   pi.registerCommand("tower-bridge", {
-    description: "Start, stop, inspect, pair, or revoke local Tower Bridge devices",
+    description: "Manage Tower Bridge, show the optional dashboard link, or pair and revoke devices",
     async handler(args, ctx) {
       const [action = "status", ...parameters] = args.trim().split(/\s+/).filter(Boolean);
       const takesDevice = action === "pair" || action === "revoke";
@@ -106,6 +108,33 @@ export function registerTowerBridge(pi, options = {}) {
           ctx.ui.notify("Tower Bridge pairing could not be created.", "error");
         }
         warnIfExposedAtEntry();
+        return;
+      }
+
+      if (action === "dashboard") {
+        warnIfExposedAtEntry();
+        if (!serveTowerUi) {
+          ctx.ui.notify("Tower Bridge dashboard mode is disabled.", "error");
+          return;
+        }
+        try {
+          const target = tower.getTarget();
+          if (!address || !target) {
+            ctx.ui.notify("Tower Bridge dashboard is not running.", "error");
+            return;
+          }
+          const boundAuthority = `${address.address}:${address.port}`;
+          if (boundAuthority !== dashboardAuthority || ctx.hasUI !== true || typeof ctx.ui.editor !== "function") {
+            throw new Error("Dashboard delivery unavailable");
+          }
+          const announcement = parseTowerAnnouncement(JSON.stringify(target));
+          const url = new URL(announcement.url);
+          url.host = boundAuthority;
+          // Never put this URL in a notification or use the editor's return value.
+          await ctx.ui.editor("Tower Bridge dashboard (insecure HTTP); copy privately and close", url.href);
+        } catch {
+          ctx.ui.notify("Tower Bridge dashboard link could not be displayed.", "error");
+        }
         return;
       }
 
