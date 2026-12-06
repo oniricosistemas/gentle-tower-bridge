@@ -7,6 +7,7 @@ import net from "node:net";
 import { DeviceAuth } from "../src/device-auth.mjs";
 import { createGateway } from "../src/gateway.mjs";
 import { isPrivateLanIPv4 } from "../src/network.mjs";
+import { parseTowerAnnouncement } from "../src/tower-process.mjs";
 
 const capability = "privateCapability_123456789";
 const target = { schema: "gentle-shell.tower/v1", host: "127.0.0.1", port: 45678,
@@ -991,6 +992,58 @@ test("LAN UI not-running response is limited to capability-shaped paths", async 
   assert.equal(shaped.statusCode, 503);
   assert.equal(shaped.body, '{"error":"Tower not running"}');
   assert.equal(shaped.body.includes(capability), false);
+  assert.equal(calls.length, 0);
+});
+
+// Advisory pin (native review review-260c0c72c4a43308, R3-001): the
+// not-running shape gate must accept every path parseTowerAnnouncement
+// accepts — if the capability generator and UI_CAPABILITY_SHAPE ever drift
+// (shorter token, extra leading segment, different alphabet), the real
+// dashboard URL would get a 400 instead of the documented 503 when Tower is
+// down. Both directions of the boundary are pinned below; these cases pass
+// as-is (pinning, not RED).
+test("LAN UI not-running gate accepts every valid announcement shape and rejects invalid ones", async () => {
+  const validTokens = ["abcdefghijklmnopqrst", "abcdefghijklmnopqrstu",
+    "Aa0_9-Aa0_9-Aa0_9-Aa0_9-", capability];
+  for (const token of validTokens) {
+    const announcement = { schema: "gentle-shell.tower/v1", host: "127.0.0.1",
+      port: 45678, url: `http://127.0.0.1:45678/${token}/` };
+    assert.doesNotThrow(() => parseTowerAnnouncement(JSON.stringify(announcement)), token);
+    const { calls, gateway } = uiFixture({ getTarget: () => null });
+    for (const path of [`/${token}/`, `/${token}`, `/${token}/sub/page`]) {
+      const res = await invoke(gateway, { host: lanAuthority, url: path });
+      assert.equal(res.statusCode, 503, path);
+      assert.equal(res.body, '{"error":"Tower not running"}');
+    }
+    assert.equal(calls.length, 0);
+  }
+  // Shapes TOKEN_PATH rejects are denied, not not-running — the gate and the
+  // announcement parser agree at the boundary.
+  const invalidPaths = ["/abcdefghijklmnopqrs/", "/x/abcdefghijklmnopqrst/",
+    "/bad!seg/abcdefghijklmnopqrst/"];
+  for (const path of invalidPaths) {
+    const announcement = { schema: "gentle-shell.tower/v1", host: "127.0.0.1",
+      port: 45678, url: `http://127.0.0.1:45678${path}` };
+    assert.throws(() => parseTowerAnnouncement(JSON.stringify(announcement)), path);
+    const { calls, gateway } = uiFixture({ getTarget: () => null });
+    const res = await invoke(gateway, { host: lanAuthority, url: path });
+    assert.equal(res.statusCode, 400, path);
+    assert.equal(calls.length, 0);
+  }
+});
+
+// Advisory pin (native review review-260c0c72c4a43308, R3-002): the shape
+// gate strips the query before testing, so a capability-shaped path carrying
+// a query still gets the not-running 503 (never the unshaped 400). Passes
+// as-is (pinning, not RED).
+test("LAN UI not-running response applies to capability-shaped paths with a query", async () => {
+  const { calls, gateway } = uiFixture({ getTarget: () => null });
+  for (const url of [`${capabilityPath}/?page=1`,
+    `${capabilityPath}/sub?next=http://x`, `${capabilityPath}?raw=`]) {
+    const res = await invoke(gateway, { host: lanAuthority, url });
+    assert.equal(res.statusCode, 503, url);
+    assert.equal(res.body, '{"error":"Tower not running"}');
+  }
   assert.equal(calls.length, 0);
 });
 
