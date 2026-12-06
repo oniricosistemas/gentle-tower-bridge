@@ -1249,13 +1249,22 @@ test("LAN UI forwards legitimate encoded characters and a raw %25", async () => 
 // Pinning (green pre-fix via the blanket %25 deny, post-fix via the bounded
 // controlled decode): a spelling whose encoding layers only become dangerous
 // beyond the pass cap is still denied — the cap fails closed as ambiguous.
+// Advisory pin (native review review-b9aa7fd781861a8f, R3-001): the second
+// payload must be a string whose decode peels exactly one layer per pass and
+// never matches dangerousPath — only the exhausted-cap branch can deny it,
+// so this test actually exercises `if (!stable) return deny(res)`. The first
+// payload instead collapses into a raw %2e at pass 0 (dangerousPath branch).
 test("LAN UI denies paths whose encoding depth exceeds the controlled-decode bound", async () => {
-  const { calls, gateway } = uiFixture();
-  const deep = `${capabilityPath}/x${"%25".repeat(16)}2e`;
-  const denied = await invoke(gateway, { host: lanAuthority, url: deep });
-  assert.equal(denied.statusCode, 400);
-  assertDenied(denied);
-  assert.equal(calls.length, 0);
+  for (const deep of [
+    `${capabilityPath}/x${"%25".repeat(16)}2e`,          // collapses to %2e at pass 0
+    `${capabilityPath}/%25${"25".repeat(8)}2e`,          // e10: one layer per pass → cap
+  ]) {
+    const { calls, gateway } = uiFixture();
+    const denied = await invoke(gateway, { host: lanAuthority, url: deep });
+    assert.equal(denied.statusCode, 400, deep);
+    assertDenied(denied);
+    assert.equal(calls.length, 0);
+  }
 });
 
 // Pinning (passes pre-fix and post-fix): the empty-segment denial runs on the
