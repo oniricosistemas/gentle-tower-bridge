@@ -1138,10 +1138,81 @@ test("LAN UI denies percent-encoded dot-segment escapes before upstream", async 
     `${capabilityPath}/a/%2e%2e/%2e%2e/secret`, `${capabilityPath}/.%2e/secret`,
     `${capabilityPath}/%2e%2e%2fsecret`, `${capabilityPath}/..%2fsecret`,
     `${capabilityPath}/%252e%252e/secret`,
+    // Multi-depth encodings (S4): each layer must stay denied after the
+    // blanket %25 term is replaced by the bounded controlled decode.
+    `${capabilityPath}/x%252e`, `${capabilityPath}/x%25252e`, `${capabilityPath}/x%2500y`,
+    `${capabilityPath}/x%250a`, `${capabilityPath}/x%252fy`, `${capabilityPath}/..%252fsecret`,
+    `${capabilityPath}/asset%255cname`,
     `${capabilityPath}/asset%5cname`, `${capabilityPath}/asset%5Cname`]) {
     assertDenied(await invoke(gateway, { host: lanAuthority, url }));
   }
   assert.equal(calls.length, 0);
+});
+
+// RED (behavior change): encoded control bytes must be denied before the
+// upstream. Pre-fix the raw deny regex covers only %2e/%2f/%25/%5c and the
+// WHATWG re-check keeps encodings in the pathname, so x%00y, x%0a, x%1f and
+// x%7f forward to the upstream (200). Post-fix the bounded controlled decode
+// denies them at pass 1 via the control-byte class.
+test("LAN UI denies encoded control bytes before upstream", async () => {
+  const { calls, gateway } = uiFixture();
+  for (const url of [`${capabilityPath}/x%00y`, `${capabilityPath}/x%0a`,
+    `${capabilityPath}/x%1f`, `${capabilityPath}/x%7f`]) {
+    const denied = await invoke(gateway, { host: lanAuthority, url });
+    assert.equal(denied.statusCode, 400);
+    assertDenied(denied);
+  }
+  assert.equal(calls.length, 0);
+});
+
+// RED (behavior change): duplicate slashes create empty segments that both
+// subtree checks pass and the upstream would receive literally. Pre-fix
+// //secret and /foo// forward to the upstream (200); post-fix the raw //
+// check denies them, fail-closed like dot segments.
+test("LAN UI denies empty path segments before upstream", async () => {
+  const { calls, gateway } = uiFixture();
+  for (const url of [`${capabilityPath}//secret`, `${capabilityPath}/foo//`]) {
+    const denied = await invoke(gateway, { host: lanAuthority, url });
+    assert.equal(denied.statusCode, 400);
+    assertDenied(denied);
+  }
+  assert.equal(calls.length, 0);
+});
+
+// RED (behavior change): the blanket %25 denial also rejected legitimate
+// encoded characters. Pre-fix /sala%2050%25 is denied (400); post-fix the
+// bounded controlled decode sees only a decoded space and a literal percent
+// (stable output) and the raw path is forwarded unchanged.
+test("LAN UI forwards legitimate encoded characters and a raw %25", async () => {
+  const { calls, gateway } = uiFixture();
+  const sala = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/sala%2050%25` });
+  assert.equal(sala.statusCode, 200);
+  assert.equal(calls[0].url, `http://127.0.0.1:45678${capabilityPath}/sala%2050%25`);
+  const png = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/100%25.png` });
+  assert.equal(png.statusCode, 200);
+  assert.equal(calls.length, 2);
+});
+
+// Pinning (green pre-fix via the blanket %25 deny, post-fix via the bounded
+// controlled decode): a spelling whose encoding layers only become dangerous
+// beyond the pass cap is still denied — the cap fails closed as ambiguous.
+test("LAN UI denies paths whose encoding depth exceeds the controlled-decode bound", async () => {
+  const { calls, gateway } = uiFixture();
+  const deep = `${capabilityPath}/x${"%25".repeat(16)}2e`;
+  const denied = await invoke(gateway, { host: lanAuthority, url: deep });
+  assert.equal(denied.statusCode, 400);
+  assertDenied(denied);
+  assert.equal(calls.length, 0);
+});
+
+// Pinning (passes pre-fix and post-fix): the empty-segment denial runs on the
+// path only — pathOnly strips the query, so // inside a query string (e.g. an
+// absolute http:// URL parameter) is forwarded untouched.
+test("LAN UI forwards requests whose query string contains //", async () => {
+  const { calls, gateway } = uiFixture();
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/?next=http://x` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls[0].url, `http://127.0.0.1:45678${capabilityPath}/?next=http://x`);
 });
 
 test("LAN UI denies non-success upstream responses without leaking them", async () => {

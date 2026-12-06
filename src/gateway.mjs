@@ -255,6 +255,29 @@ function decodeEscapes(text) {
     .replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
+// Controlled-decode bound for the UI path-admission gate below. Mirrors the
+// bounded fail-closed precedent of NORMALIZATION_PASSES: output still changing
+// at the cap is denied as ambiguous.
+const DECODE_PASSES = 8;
+
+// Byte-wise Latin-1 percent decode used ONLY for pattern decisions in the
+// controlled-decode gate below; its result is never forwarded and no UTF-8
+// interpretation happens (Latin-1 bytes are enough for the patterns checked).
+// Every well-formed %XX becomes String.fromCharCode(XX); any other % (a
+// malformed escape) stays literal.
+function decodeLatin1Percent(text) {
+  return text.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+// Dangerous forms checked on every controlled-decode pass output: dot
+// segments, a literal backslash, encoded separators still on the surface, and
+// control bytes. 0x20 is deliberately excluded: a decoded %20 space is a
+// legitimate path character and must not be denied.
+function dangerousPath(text) {
+  return /(^|\/)\.\.?(\/|$)/.test(text) || text.includes("\\") ||
+    /%2e|%2f|%5c/i.test(text) || /[\x00-\x1f\x7f]/.test(text);
+}
+
 function normalize(text) {
   for (let pass = 0; pass < NORMALIZATION_PASSES; pass++) text = decodeEscapes(text);
   return text;
@@ -472,9 +495,26 @@ export function createGateway(options = {}) {
         // URL normalization can never escape it.
         if (pathOnly !== capability && !pathOnly.startsWith(`${capability}/`)) return deny(res);
         if (/(^|\/)\.\.?(\/|$)/.test(pathOnly)) return deny(res);
-        // No encoded separators, backslashes or double-encoding: an upstream
-        // that decodes before splitting must not reinterpret the subtree suffix.
-        if (/%2e|%2f|%25|%5c/i.test(pathOnly)) return deny(res);
+        // Duplicate slashes create empty segments that both subtree checks pass
+        // and the upstream would receive literally; fail-closed like dot segments.
+        if (pathOnly.includes("//")) return deny(res);
+        // No encoded separators or backslashes: an upstream that decodes before
+        // splitting must not reinterpret the subtree suffix.
+        if (/%2e|%2f|%5c/i.test(pathOnly)) return deny(res);
+        // Controlled decode: an upstream that decodes before splitting must not be
+        // able to reinterpret the subtree suffix at any encoding depth. Each pass
+        // decodes well-formed %XX to its Latin-1 byte (pattern checks only — the
+        // forwarded path stays raw); stable output means no further encoding layers.
+        // The pass cap fails closed like the API-side normalization bound.
+        let previous = pathOnly;
+        let stable = false;
+        for (let pass = 0; pass < DECODE_PASSES; pass++) {
+          const next = decodeLatin1Percent(previous);
+          if (next === previous) { stable = true; break; }
+          if (dangerousPath(next)) return deny(res);
+          previous = next;
+        }
+        if (!stable) return deny(res);
         const destination = new URL(request.url, target.url);
         // The WHATWG parser resolves percent-encoded dot segments, so the raw
         // check above is not enough: re-check the normalized destination so no
