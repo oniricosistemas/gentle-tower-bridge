@@ -3,6 +3,8 @@ import test from "node:test";
 
 import { bridgeOptionsFromEnv } from "../src/config.mjs";
 import { registerTowerBridgeFromEnv } from "../src/entrypoint.mjs";
+import { DeviceAuth } from "../src/device-auth.mjs";
+import { createGateway } from "../src/gateway.mjs";
 
 const exact = {
   GENTLE_TOWER_BRIDGE_INSECURE_LAN: "1",
@@ -93,6 +95,17 @@ test("UI flag is rejected alone or with a value other than 1", () => {
     assert.throws(() => bridgeOptionsFromEnv(env), {
       message: "Invalid Tower Bridge environment configuration",
     });
+  }
+});
+
+// Mirror of the gateway's limit-validation contract (gateway.test.mjs covers
+// the same class inline in its invalid-configuration cases): every named
+// limit, requestBytes included, must be a positive safe integer. These
+// rejections run at the createGateway level, independently of bridgeOptionsFromEnv.
+test("gateway limit validation rejects invalid requestBytes values", () => {
+  for (const requestBytes of [0, -1, 1.5, "1048576"]) {
+    assert.throws(() => createGateway({ auth: new DeviceAuth(), getTarget: () => null,
+      limits: { requestBytes } }), /Invalid gateway configuration/);
   }
 });
 

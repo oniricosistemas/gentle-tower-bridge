@@ -7,6 +7,7 @@ import net from "node:net";
 import { DeviceAuth } from "../src/device-auth.mjs";
 import { createGateway } from "../src/gateway.mjs";
 import { isPrivateLanIPv4 } from "../src/network.mjs";
+import { parseTowerAnnouncement } from "../src/tower-process.mjs";
 
 const capability = "privateCapability_123456789";
 const target = { schema: "gentle-shell.tower/v1", host: "127.0.0.1", port: 45678,
@@ -994,8 +995,60 @@ test("LAN UI not-running response is limited to capability-shaped paths", async 
   assert.equal(calls.length, 0);
 });
 
+// Advisory pin (native review review-260c0c72c4a43308, R3-001): the
+// not-running shape gate must accept every path parseTowerAnnouncement
+// accepts — if the capability generator and UI_CAPABILITY_SHAPE ever drift
+// (shorter token, extra leading segment, different alphabet), the real
+// dashboard URL would get a 400 instead of the documented 503 when Tower is
+// down. Both directions of the boundary are pinned below; these cases pass
+// as-is (pinning, not RED).
+test("LAN UI not-running gate accepts every valid announcement shape and rejects invalid ones", async () => {
+  const validTokens = ["abcdefghijklmnopqrst", "abcdefghijklmnopqrstu",
+    "Aa0_9-Aa0_9-Aa0_9-Aa0_9-", capability];
+  for (const token of validTokens) {
+    const announcement = { schema: "gentle-shell.tower/v1", host: "127.0.0.1",
+      port: 45678, url: `http://127.0.0.1:45678/${token}/` };
+    assert.doesNotThrow(() => parseTowerAnnouncement(JSON.stringify(announcement)), token);
+    const { calls, gateway } = uiFixture({ getTarget: () => null });
+    for (const path of [`/${token}/`, `/${token}`, `/${token}/sub/page`]) {
+      const res = await invoke(gateway, { host: lanAuthority, url: path });
+      assert.equal(res.statusCode, 503, path);
+      assert.equal(res.body, '{"error":"Tower not running"}');
+    }
+    assert.equal(calls.length, 0);
+  }
+  // Shapes TOKEN_PATH rejects are denied, not not-running — the gate and the
+  // announcement parser agree at the boundary.
+  const invalidPaths = ["/abcdefghijklmnopqrs/", "/x/abcdefghijklmnopqrst/",
+    "/bad!seg/abcdefghijklmnopqrst/"];
+  for (const path of invalidPaths) {
+    const announcement = { schema: "gentle-shell.tower/v1", host: "127.0.0.1",
+      port: 45678, url: `http://127.0.0.1:45678${path}` };
+    assert.throws(() => parseTowerAnnouncement(JSON.stringify(announcement)), path);
+    const { calls, gateway } = uiFixture({ getTarget: () => null });
+    const res = await invoke(gateway, { host: lanAuthority, url: path });
+    assert.equal(res.statusCode, 400, path);
+    assert.equal(calls.length, 0);
+  }
+});
+
+// Advisory pin (native review review-260c0c72c4a43308, R3-002): the shape
+// gate strips the query before testing, so a capability-shaped path carrying
+// a query still gets the not-running 503 (never the unshaped 400). Passes
+// as-is (pinning, not RED).
+test("LAN UI not-running response applies to capability-shaped paths with a query", async () => {
+  const { calls, gateway } = uiFixture({ getTarget: () => null });
+  for (const url of [`${capabilityPath}/?page=1`,
+    `${capabilityPath}/sub?next=http://x`, `${capabilityPath}?raw=`]) {
+    const res = await invoke(gateway, { host: lanAuthority, url });
+    assert.equal(res.statusCode, 503, url);
+    assert.equal(res.body, '{"error":"Tower not running"}');
+  }
+  assert.equal(calls.length, 0);
+});
+
 // Memory-bound regression: a denied POST must not buffer its body (up to
-// limits.responseBytes) before the Tower/capability checks deny it. The req is
+// limits.requestBytes) before the Tower/capability checks deny it. The req is
 // built inline so the test can observe that the stream was never consumed.
 test("LAN UI deny paths leave the request body unread", async () => {
   const payload = "payload that must not be read";
@@ -1018,6 +1071,45 @@ test("LAN UI deny paths leave the request body unread", async () => {
     assert.equal(req.readableEnded, false, "deny path must not consume the request body");
     assert.equal(calls.length, 0);
   }
+});
+
+// RED (behavior change): limits.requestBytes is the dedicated dashboard
+// upload bound. Pre-fix, createGateway({ limits: { requestBytes: 64 } }) throws
+// "Invalid gateway configuration" (requestBytes is an unknown limit key), so
+// this test fails before the fix. After it, a declared Content-Length between
+// requestBytes and the default responseBytes is denied at admission with zero
+// upstream calls, while a body at the requestBytes boundary still forwards.
+test("LAN UI POST bodies are bounded by requestBytes independently of responseBytes", async () => {
+  const { calls, gateway } = uiFixture({ limits: { requestBytes: 64 } });
+  const over = "x".repeat(100);
+  const denied = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: over,
+    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(over))],
+  });
+  assertDenied(denied);
+  assert.equal(calls.length, 0);
+  const atLimit = "y".repeat(64);
+  const forwarded = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: atLimit,
+    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(atLimit))],
+  });
+  assert.equal(forwarded.statusCode, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(String(calls[0].body), atLimit);
+});
+
+// Pinning (passes pre-fix via limits.responseBytes and post-fix via
+// limits.requestBytes, both 1 MiB by default): an oversized dashboard upload
+// keeps being denied at admission with default limits.
+test("LAN UI POST over the default 1 MiB request bound is denied", async () => {
+  const { calls, gateway } = uiFixture();
+  const over = "x".repeat(1024 * 1024 + 1);
+  const denied = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: over,
+    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(over))],
+  });
+  assertDenied(denied);
+  assert.equal(calls.length, 0);
 });
 
 test("LAN UI streams server-sent events without buffering", async () => {
@@ -1099,10 +1191,90 @@ test("LAN UI denies percent-encoded dot-segment escapes before upstream", async 
     `${capabilityPath}/a/%2e%2e/%2e%2e/secret`, `${capabilityPath}/.%2e/secret`,
     `${capabilityPath}/%2e%2e%2fsecret`, `${capabilityPath}/..%2fsecret`,
     `${capabilityPath}/%252e%252e/secret`,
+    // Multi-depth encodings (S4): each layer must stay denied after the
+    // blanket %25 term is replaced by the bounded controlled decode.
+    `${capabilityPath}/x%252e`, `${capabilityPath}/x%25252e`, `${capabilityPath}/x%2500y`,
+    `${capabilityPath}/x%250a`, `${capabilityPath}/x%252fy`, `${capabilityPath}/..%252fsecret`,
+    `${capabilityPath}/asset%255cname`,
     `${capabilityPath}/asset%5cname`, `${capabilityPath}/asset%5Cname`]) {
     assertDenied(await invoke(gateway, { host: lanAuthority, url }));
   }
   assert.equal(calls.length, 0);
+});
+
+// RED (behavior change): encoded control bytes must be denied before the
+// upstream. Pre-fix the raw deny regex covers only %2e/%2f/%25/%5c and the
+// WHATWG re-check keeps encodings in the pathname, so x%00y, x%0a, x%1f and
+// x%7f forward to the upstream (200). Post-fix the bounded controlled decode
+// denies them at pass 1 via the control-byte class.
+test("LAN UI denies encoded control bytes before upstream", async () => {
+  const { calls, gateway } = uiFixture();
+  for (const url of [`${capabilityPath}/x%00y`, `${capabilityPath}/x%0a`,
+    `${capabilityPath}/x%1f`, `${capabilityPath}/x%7f`]) {
+    const denied = await invoke(gateway, { host: lanAuthority, url });
+    assert.equal(denied.statusCode, 400);
+    assertDenied(denied);
+  }
+  assert.equal(calls.length, 0);
+});
+
+// RED (behavior change): duplicate slashes create empty segments that both
+// subtree checks pass and the upstream would receive literally. Pre-fix
+// //secret and /foo// forward to the upstream (200); post-fix the raw //
+// check denies them, fail-closed like dot segments.
+test("LAN UI denies empty path segments before upstream", async () => {
+  const { calls, gateway } = uiFixture();
+  for (const url of [`${capabilityPath}//secret`, `${capabilityPath}/foo//`]) {
+    const denied = await invoke(gateway, { host: lanAuthority, url });
+    assert.equal(denied.statusCode, 400);
+    assertDenied(denied);
+  }
+  assert.equal(calls.length, 0);
+});
+
+// RED (behavior change): the blanket %25 denial also rejected legitimate
+// encoded characters. Pre-fix /sala%2050%25 is denied (400); post-fix the
+// bounded controlled decode sees only a decoded space and a literal percent
+// (stable output) and the raw path is forwarded unchanged.
+test("LAN UI forwards legitimate encoded characters and a raw %25", async () => {
+  const { calls, gateway } = uiFixture();
+  const sala = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/sala%2050%25` });
+  assert.equal(sala.statusCode, 200);
+  assert.equal(calls[0].url, `http://127.0.0.1:45678${capabilityPath}/sala%2050%25`);
+  const png = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/100%25.png` });
+  assert.equal(png.statusCode, 200);
+  assert.equal(calls.length, 2);
+});
+
+// Pinning (green pre-fix via the blanket %25 deny, post-fix via the bounded
+// controlled decode): a spelling whose encoding layers only become dangerous
+// beyond the pass cap is still denied — the cap fails closed as ambiguous.
+// Advisory pin (native review review-b9aa7fd781861a8f, R3-001): the second
+// payload must be a string whose decode peels exactly one layer per pass and
+// never matches dangerousPath — only the exhausted-cap branch can deny it,
+// so this test actually exercises `if (!stable) return deny(res)`. The first
+// payload instead collapses into a raw %2e at pass 0 (dangerousPath branch).
+test("LAN UI denies paths whose encoding depth exceeds the controlled-decode bound", async () => {
+  for (const deep of [
+    `${capabilityPath}/x${"%25".repeat(16)}2e`,          // collapses to %2e at pass 0
+    `${capabilityPath}/%25${"25".repeat(8)}2e`,          // e10: one layer per pass → cap
+  ]) {
+    const { calls, gateway } = uiFixture();
+    const denied = await invoke(gateway, { host: lanAuthority, url: deep });
+    assert.equal(denied.statusCode, 400, deep);
+    assertDenied(denied);
+    assert.equal(calls.length, 0);
+  }
+});
+
+// Pinning (passes pre-fix and post-fix): the empty-segment denial runs on the
+// path only — pathOnly strips the query, so // inside a query string (e.g. an
+// absolute http:// URL parameter) is forwarded untouched.
+test("LAN UI forwards requests whose query string contains //", async () => {
+  const { calls, gateway } = uiFixture();
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/?next=http://x` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls[0].url, `http://127.0.0.1:45678${capabilityPath}/?next=http://x`);
 });
 
 test("LAN UI denies non-success upstream responses without leaking them", async () => {
@@ -1257,6 +1429,79 @@ test("LAN UI copies only Content-Type, CSP and X-Frame-Options from upstream res
   assert.equal(res.headers["content-disposition"], undefined);
   assert.equal(res.headers["last-modified"], undefined);
   assert.equal(res.headers["content-length"], undefined);
+});
+
+// RED (behavior change): for the dashboard exception, headerCount/headerBytes
+// bound only the upstream headers actually forwarded to the client
+// (Content-Type, CSP, X-Frame-Options). Every upstream header is still
+// validated, but validated-and-discarded headers no longer consume the
+// client-facing bounds. Pre-fix, entries.length counts them all: 100 small
+// discarded headers trip headerCount (64) and the response is falsely denied.
+// Post-fix: 200 with the body intact and none of the discarded headers copied.
+// The gateway's own fixed response headers are constant and not counted; total
+// received header bytes remain bounded by the transport's maxHeaderSize
+// (limits.headerBytes passed to transport), so discarding these headers from
+// the accounting does not unbound the gateway's work.
+test("LAN UI headerCount bounds only the upstream headers forwarded to the client", async () => {
+  const discarded = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`x-foo-${i}`, "v"]));
+  const upstreamCalls = [];
+  const { gateway } = uiFixture({
+    transport: async () => { upstreamCalls.push(1); return { statusCode: 200,
+      headers: { "content-type": "text/html; charset=utf-8", ...discarded },
+      body: Readable.from(["<html>dashboard</html>"]) }; },
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, "<html>dashboard</html>");
+  assert.deepEqual(Object.keys(res.headers).sort(), ["cache-control", "connection",
+    "content-security-policy", "content-type", "referrer-policy",
+    "x-content-type-options", "x-frame-options"]);
+  for (const key of Object.keys(discarded)) assert.equal(res.headers[key], undefined);
+  assert.equal(upstreamCalls.length, 1);
+});
+
+// RED (behavior change), same fix, byte bound isolated: 51 total headers stay
+// under headerCount, so pre-fix the denial is headerBytes alone (discarded
+// headers put the total over limits.headerBytes = 64) while the single
+// forwarded header (content-type) fits well within it. Post-fix: 200.
+test("LAN UI headerBytes bounds only the forwarded upstream bytes", async () => {
+  const discarded = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`x-foo-${i}`, "v"]));
+  const upstreamCalls = [];
+  const { gateway } = uiFixture({
+    limits: { headerBytes: 64 },
+    transport: async () => { upstreamCalls.push(1); return { statusCode: 200,
+      headers: { "content-type": "text/html", ...discarded },
+      body: Readable.from(["<html>dashboard</html>"]) }; },
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, "<html>dashboard</html>");
+  assert.equal(res.headers["content-type"], "text/html");
+  for (const key of Object.keys(discarded)) assert.equal(res.headers[key], undefined);
+  assert.equal(upstreamCalls.length, 1);
+});
+
+// Pinning (passes before and after the forwarded-header accounting fix): the
+// per-header validation still runs over EVERY upstream header — including
+// headers that are never forwarded — so an invalid discarded header name or
+// value, a duplicate Content-Type, and non-identity Content-Encoding still
+// deny 400. (Missing Content-Type on a non-bodyless response is pinned in the
+// bodyless test above.)
+test("LAN UI validates every upstream header even when it is not forwarded", async () => {
+  for (const headers of [
+    { "content-type": "text/html", "x-bad": "\x7f" },
+    { "content-type": "text/html", "bad name": "v" },
+    { "content-type": "text/html", "Content-Type": "text/html" },
+    { "content-type": "text/html", "content-encoding": "gzip" },
+  ]) {
+    const upstreamCalls = [];
+    const { gateway } = uiFixture({
+      transport: async () => { upstreamCalls.push(1); return { statusCode: 200, headers,
+        body: Readable.from(["<html>dashboard</html>"]) }; },
+    });
+    assertDenied(await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` }));
+    assert.equal(upstreamCalls.length, 1);
+  }
 });
 
 // When the upstream HTML response omits Content-Security-Policy the gateway

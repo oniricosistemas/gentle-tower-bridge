@@ -7,7 +7,7 @@ import { isPrivateLanIPv4 } from "./network.mjs";
 const ERROR_BODY = '{"error":"Request denied"}';
 const DEFAULT_LIMITS = Object.freeze({
   urlBytes: 2048, headerBytes: 16384, headerCount: 64, pairBytes: 1024,
-  responseBytes: 1024 * 1024, pairAttempts: 5, rateAddresses: 1024,
+  responseBytes: 1024 * 1024, requestBytes: 1024 * 1024, pairAttempts: 5, rateAddresses: 1024,
   rateWindowMs: 60_000, timeoutMs: 10_000, connections: 64,
   streams: 16, eventBytes: 64 * 1024,
 });
@@ -123,7 +123,7 @@ function admission(req, config) {
     // exact same-origin HTTP origin of this listener; never the origins list.
     if (headers.origin !== undefined && headers.origin !== `http://${authority}`) return null;
     if (!["GET", "HEAD", "POST"].includes(req.method)) return null;
-    if (Number(headers["content-length"] ?? 0) > limits.responseBytes) return null;
+    if (Number(headers["content-length"] ?? 0) > limits.requestBytes) return null;
     // Only POST may carry a body; GET/HEAD framing stays unambiguous.
     if (req.method !== "POST" && Number(headers["content-length"] ?? 0) !== 0) return null;
     return { kind: "ui", headers, url: req.url, method: req.method };
@@ -253,6 +253,29 @@ const SSE_FORBIDDEN = /^(?:content-encoding|set-cookie2?|cookie|location|authori
 function decodeEscapes(text) {
   return text.replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+// Controlled-decode bound for the UI path-admission gate below. Mirrors the
+// bounded fail-closed precedent of NORMALIZATION_PASSES: output still changing
+// at the cap is denied as ambiguous.
+const DECODE_PASSES = 8;
+
+// Byte-wise Latin-1 percent decode used ONLY for pattern decisions in the
+// controlled-decode gate below; its result is never forwarded and no UTF-8
+// interpretation happens (Latin-1 bytes are enough for the patterns checked).
+// Every well-formed %XX becomes String.fromCharCode(XX); any other % (a
+// malformed escape) stays literal.
+function decodeLatin1Percent(text) {
+  return text.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+// Dangerous forms checked on every controlled-decode pass output: dot
+// segments, a literal backslash, encoded separators still on the surface, and
+// control bytes. 0x20 is deliberately excluded: a decoded %20 space is a
+// legitimate path character and must not be denied.
+function dangerousPath(text) {
+  return /(^|\/)\.\.?(\/|$)/.test(text) || text.includes("\\") ||
+    /%2e|%2f|%5c/i.test(text) || /[\x00-\x1f\x7f]/.test(text);
 }
 
 function normalize(text) {
@@ -472,9 +495,26 @@ export function createGateway(options = {}) {
         // URL normalization can never escape it.
         if (pathOnly !== capability && !pathOnly.startsWith(`${capability}/`)) return deny(res);
         if (/(^|\/)\.\.?(\/|$)/.test(pathOnly)) return deny(res);
-        // No encoded separators, backslashes or double-encoding: an upstream
-        // that decodes before splitting must not reinterpret the subtree suffix.
-        if (/%2e|%2f|%25|%5c/i.test(pathOnly)) return deny(res);
+        // Duplicate slashes create empty segments that both subtree checks pass
+        // and the upstream would receive literally; fail-closed like dot segments.
+        if (pathOnly.includes("//")) return deny(res);
+        // No encoded separators or backslashes: an upstream that decodes before
+        // splitting must not reinterpret the subtree suffix.
+        if (/%2e|%2f|%5c/i.test(pathOnly)) return deny(res);
+        // Controlled decode: an upstream that decodes before splitting must not be
+        // able to reinterpret the subtree suffix at any encoding depth. Each pass
+        // decodes well-formed %XX to its Latin-1 byte (pattern checks only — the
+        // forwarded path stays raw); stable output means no further encoding layers.
+        // The pass cap fails closed like the API-side normalization bound.
+        let previous = pathOnly;
+        let stable = false;
+        for (let pass = 0; pass < DECODE_PASSES; pass++) {
+          const next = decodeLatin1Percent(previous);
+          if (next === previous) { stable = true; break; }
+          if (dangerousPath(next)) return deny(res);
+          previous = next;
+        }
+        if (!stable) return deny(res);
         const destination = new URL(request.url, target.url);
         // The WHATWG parser resolves percent-encoded dot segments, so the raw
         // check above is not enough: re-check the normalized destination so no
@@ -484,11 +524,11 @@ export function createGateway(options = {}) {
             (normalizedPath !== capability && !normalizedPath.startsWith(`${capability}/`))) return deny(res);
         // Only a request that will actually be forwarded is read: buffering the
         // body before the Tower/capability checks lets a LAN client pin up to
-        // limits.responseBytes per POST inside limits.connections for a request
+        // limits.requestBytes per POST inside limits.connections for a request
         // that is denied anyway. The content-length mismatch deny must run
         // after the body is read (it compares body.length).
         const body = request.method === "POST"
-          ? await collect(req, limits.responseBytes, controller.signal)
+          ? await collect(req, limits.requestBytes, controller.signal)
           : await collect(req, 0, controller.signal);
         if (request.headers["content-length"] !== undefined &&
             body.length !== Number(request.headers["content-length"])) return deny(res);
@@ -514,14 +554,22 @@ export function createGateway(options = {}) {
         // carry the loopback upstream origin and error pages may leak internals.
         if (!Number.isInteger(status) || status < 200 || status >= 300) return denyUpstream();
         const entries = Object.entries(upstream.headers);
-        let headerBytes = 0;
+        // headerCount/headerBytes bound only the upstream headers actually
+        // forwarded to the client (the three copied fields below). Validation
+        // above still runs over EVERY upstream header; the gateway's own fixed
+        // response headers (Cache-Control, nosniff, etc.) are constant and not
+        // counted. Total received header bytes remain bounded by the
+        // transport's maxHeaderSize (limits.headerBytes passed to transport),
+        // so dropping discarded headers from the accounting does not unbound
+        // the gateway's work.
+        let forwardedCount = 0;
+        let forwardedHeaderBytes = 0;
         let contentType;
         let contentSecurityPolicy;
         let frameOptions;
         for (const [key, value] of entries) {
           const lower = key.toLowerCase();
           const text = String(value);
-          headerBytes += Buffer.byteLength(key) + Buffer.byteLength(text) + 4;
           if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) || /[^\x20-\x7e]/.test(text)) return denyUpstream();
           if (lower === "content-encoding" && text.toLowerCase() !== "identity") return denyUpstream();
           if (UI_RESPONSE_STRIPPED.test(lower)) continue;
@@ -529,13 +577,16 @@ export function createGateway(options = {}) {
             if (contentType !== undefined || !/^[\x20-\x7e]+$/.test(text) ||
                 !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+\//.test(text)) return denyUpstream();
             contentType = text;
-          }
-          if (lower === "content-security-policy") contentSecurityPolicy = text;
-          if (lower === "x-frame-options") frameOptions = text;
+          } else if (lower === "content-security-policy") contentSecurityPolicy = text;
+          else if (lower === "x-frame-options") frameOptions = text;
+          else continue;
+          // Only copied headers count toward the client-facing bounds.
+          forwardedCount++;
+          forwardedHeaderBytes += Buffer.byteLength(key) + Buffer.byteLength(text) + 4;
         }
         const bodyless = request.method === "HEAD" || status === 204 || status === 205;
         if ((!bodyless && contentType === undefined) ||
-            entries.length > limits.headerCount || headerBytes > limits.headerBytes) return denyUpstream();
+            forwardedCount > limits.headerCount || forwardedHeaderBytes > limits.headerBytes) return denyUpstream();
         if (bodyless) {
           await collect(upstream.body, 0, controller.signal);
           ensureDeadline();
