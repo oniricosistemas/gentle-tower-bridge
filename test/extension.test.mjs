@@ -237,6 +237,7 @@ test("loopback commands never emit the insecure LAN warning", async () => {
 });
 
 test("dashboard delivers the live managed link only through the interactive editor", async () => {
+  const warning = "EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.";
   const harness = createHarness({
     gatewayOptions: { allowInsecureLanBind: true, serveTowerUi: true, authority: "192.168.1.20:4124" },
     gatewayFactory: () => ({ listen: async () => ({ address: "192.168.1.20", port: 4124 }), close: async () => {} }),
@@ -252,11 +253,14 @@ test("dashboard delivers the live managed link only through the interactive edit
   assert.deepEqual(harness.towerCalls, []);
 
   await handler("start", harness.ctx);
+  harness.notifications.length = 0;
   await handler("dashboard", harness.ctx);
   assert.deepEqual(delivered, [[
     "Tower Bridge dashboard (insecure HTTP); copy privately and close",
     "http://192.168.1.20:4124/upstream-secret-token/",
   ]]);
+  // warnIfExposedAtEntry fires exactly once on the successful dashboard path too.
+  assert.deepEqual(harness.notifications, [[warning, "warning"]]);
   await handler("stop", harness.ctx);
   await handler("dashboard", harness.ctx);
   assert.deepEqual(harness.notifications.at(-1), ["Tower Bridge dashboard is not running.", "error"]);
@@ -266,25 +270,32 @@ test("dashboard delivers the live managed link only through the interactive edit
 });
 
 test("dashboard denies link delivery when disabled, headless, invalidly bound or the editor fails", async () => {
+  const warning = "EXPERIMENTAL INSECURE LAN HTTP: pairing credentials, bearer tokens, sessions, and events can be intercepted on the local network. No TLS. Never expose through router port-forwarding or to the public Internet.";
   const enabled = { allowInsecureLanBind: true, serveTowerUi: true, authority: "192.168.1.20:4124" };
+  // Each local cause notifies its own distinct message; warnIfExposedAtEntry must
+  // fire exactly once and no cause may double-notify (full-list deepEqual below).
   const cases = [
-    [{ ...enabled, serveTowerUi: false }, true, "192.168.1.20", "Tower Bridge dashboard mode is disabled.", 0],
-    [enabled, false, "192.168.1.20", "Tower Bridge dashboard link could not be displayed.", 0],
-    [enabled, true, "192.168.1.21", "Tower Bridge dashboard link could not be displayed.", 0],
-    [enabled, true, "192.168.1.20", "Tower Bridge dashboard link could not be displayed.", 1],
+    // [gatewayOptions, hasUI, bound address, editor mode, expected message, expected editor calls]
+    [{ ...enabled, serveTowerUi: false }, true, "192.168.1.20", "throw", "Tower Bridge dashboard mode is disabled.", 0],
+    [enabled, false, "192.168.1.20", "throw", "Tower Bridge dashboard requires an interactive session.", 0],
+    [enabled, true, "192.168.1.21", "throw", "Tower Bridge dashboard authority does not match this session.", 0],
+    [enabled, true, "192.168.1.20", "absent", "Tower Bridge dashboard editor is unavailable.", 0],
+    // Pinning (d): the editor itself throwing keeps the single generic message.
+    [enabled, true, "192.168.1.20", "throw", "Tower Bridge dashboard link could not be displayed.", 1],
   ];
-  for (const [gatewayOptions, hasUI, address, message, expectedEditorCalls] of cases) {
+  for (const [gatewayOptions, hasUI, address, editorMode, message, expectedEditorCalls] of cases) {
     const harness = createHarness({ gatewayOptions,
       gatewayFactory: () => ({ listen: async () => ({ address, port: 4124 }), close: async () => {} }) });
     const { handler } = harness.commands.get("tower-bridge");
     let editorCalls = 0;
     harness.ctx.hasUI = hasUI;
-    harness.ctx.ui.editor = async (_title, value) => { editorCalls++; throw new Error(value); };
+    if (editorMode === "throw") {
+      harness.ctx.ui.editor = async (_title, value) => { editorCalls++; throw new Error(value); };
+    }
     await handler("start", harness.ctx);
     harness.notifications.length = 0;
     await handler("dashboard", harness.ctx);
-    assert.deepEqual(harness.notifications.find(([_, level]) => level === "error"), [message, "error"]);
-    assert.ok(harness.notifications.some(([text, level]) => level === "warning" && text.startsWith("EXPERIMENTAL INSECURE LAN HTTP:")));
+    assert.deepEqual(harness.notifications, [[warning, "warning"], [message, "error"]]);
     assert.doesNotMatch(JSON.stringify(harness.notifications), /upstream-secret-token/);
     assert.equal(editorCalls, expectedEditorCalls);
     assert.deepEqual(harness.towerCalls, ["start"]);

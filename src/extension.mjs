@@ -124,9 +124,20 @@ export function registerTowerBridge(pi, options = {}) {
             return;
           }
           const boundAuthority = `${address.address}:${address.port}`;
-          if (boundAuthority !== dashboardAuthority || ctx.hasUI !== true || typeof ctx.ui.editor !== "function") {
-            throw new Error("Dashboard delivery unavailable");
+          if (boundAuthority !== dashboardAuthority) {
+            ctx.ui.notify("Tower Bridge dashboard authority does not match this session.", "error");
+            return;
           }
+          if (ctx.hasUI !== true) {
+            ctx.ui.notify("Tower Bridge dashboard requires an interactive session.", "error");
+            return;
+          }
+          if (typeof ctx.ui.editor !== "function") {
+            ctx.ui.notify("Tower Bridge dashboard editor is unavailable.", "error");
+            return;
+          }
+          // JSON round-trip re-validates the announcement shape at each use, so a
+          // mutated or invalid target from getTarget() fails closed, not trusted.
           const announcement = parseTowerAnnouncement(JSON.stringify(target));
           const url = new URL(announcement.url);
           url.host = boundAuthority;
