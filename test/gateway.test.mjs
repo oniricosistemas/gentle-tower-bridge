@@ -879,6 +879,7 @@ test("socket ownership cannot exceed connection bound and full close destroys ow
 });
 
 const lanAuthority = "192.168.1.20:8080";
+const lanOrigin = `http://${lanAuthority}`;
 const capabilityPath = `/${capability}`;
 function uiFixture(options = {}) {
   const calls = [];
@@ -913,20 +914,54 @@ test("LAN UI flag forwards only the live capability subtree", async () => {
   assert.equal(room.statusCode, 200);
   assert.equal(calls[1].url, `http://127.0.0.1:45678${capabilityPath}/rooms/live?view=1`);
 
-  const talk = JSON.stringify({ text: "hola" });
-  const post = await invoke(gateway, {
-    method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: talk,
-    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(talk))],
-  });
-  assert.equal(post.statusCode, 200);
-  assert.equal(calls[2].method, "POST");
-  assert.equal(String(calls[2].body), talk);
-
   for (const url of ["/", "/index.html", "/api/action", "/api/sessions",
     `${capabilityPath}X/`, `/other${capabilityPath}/`, `${capabilityPath}/../secret`]) {
     assertDenied(await invoke(gateway, { host: lanAuthority, url }));
   }
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
+});
+
+test("LAN UI action POST satisfies Tower's exact loopback Origin rule", async () => {
+  const upstreamOrigin = `http://${target.host}:${target.port}`;
+  const calls = [];
+  const { gateway } = uiFixture({ transport: async (url, init) => {
+    calls.push({ url: url.href, method: init.method, headers: init.headers, body: String(init.body) });
+    if (init.method === "POST" && init.headers.origin !== upstreamOrigin) {
+      return { statusCode: 403, headers: {}, body: Readable.from([]) };
+    }
+    return { statusCode: 202, headers: { "content-type": "application/json" },
+      body: Readable.from(['{"accepted":true}']) };
+  } });
+  const body = JSON.stringify({ text: "hola" });
+  const res = await invoke(gateway, {
+    method: "POST", host: lanAuthority, url: `${capabilityPath}/api/action`, body,
+    headers: ["Origin", lanOrigin, "Content-Type", "application/json",
+      "X-Forwarded-Origin", "https://evil.invalid", "Forwarded", "host=evil.invalid;proto=https"],
+  });
+  assert.equal(res.statusCode, 202);
+  assert.equal(res.body, '{"accepted":true}');
+  assert.equal(res.headers["content-type"], "application/json");
+  assert.deepEqual(calls, [{ url: `${target.url}api/action`, method: "POST", body,
+    headers: { origin: upstreamOrigin, "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(body)) } }]);
+});
+
+test("LAN UI action POST denies absent, foreign or duplicate Origin before forwarding", async () => {
+  const { calls, gateway } = uiFixture({ origins: [origin] });
+  for (const [label, originHeaders] of [
+    ["foreign API-allowlisted Origin", ["Origin", origin]],
+    ["duplicate Origin", ["Origin", lanOrigin, "Origin", lanOrigin]],
+    ["absent Origin", []],
+  ]) {
+    const res = await invoke(gateway, {
+      method: "POST", host: lanAuthority, url: `${capabilityPath}/api/action`, body: '{"text":"hola"}',
+      headers: [...originHeaders, "Content-Type", "application/json", "X-Forwarded-Origin", lanOrigin],
+    });
+    assert.equal(res.statusCode, 400, label);
+    assert.deepEqual(res.headers, denialHeaders);
+    assertDenied(res);
+    assert.equal(calls.length, 0, label);
+  }
 });
 
 // Pinning/tripwire: a root (empty) capability must deny with zero upstream calls.
@@ -953,17 +988,18 @@ test("capability subtree stays denied without the UI flag", async () => {
   assert.equal(calls.length, 0);
 });
 
-test("LAN UI enforces exact Host and same-origin-or-absent Origin", async () => {
+test("LAN UI GET enforces exact Host and strips an accepted Origin", async () => {
   const { calls, gateway } = uiFixture();
   assertDenied(await invoke(gateway, { host: "evil.invalid:8080", url: `${capabilityPath}/` }));
   for (const origin of ["https://evil.invalid", "http://192.168.1.20:8081", "null"]) {
     assertDenied(await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/`, headers: ["Origin", origin] }));
   }
   const sameOrigin = await invoke(gateway, {
-    host: lanAuthority, url: `${capabilityPath}/`, headers: ["Origin", "http://192.168.1.20:8080"],
+    host: lanAuthority, url: `${capabilityPath}/`, headers: ["Origin", lanOrigin],
   });
   assert.equal(sameOrigin.statusCode, 200);
   assert.equal(calls.length, 1);
+  assert.equal(calls[0].headers.origin, undefined);
 });
 
 test("LAN UI reports a generic not-running response without capability", async () => {
@@ -1062,7 +1098,7 @@ test("LAN UI deny paths leave the request body unread", async () => {
     const { calls, gateway } = uiFixture(options);
     const req = Readable.from([Buffer.from(payload)]);
     Object.assign(req, { method: "POST", url,
-      rawHeaders: ["Host", lanAuthority, "Content-Length", String(Buffer.byteLength(payload))],
+      rawHeaders: ["Host", lanAuthority, "Origin", lanOrigin, "Content-Length", String(Buffer.byteLength(payload))],
       socket: { remoteAddress: "10.0.0.2" } });
     const res = { headers: {}, body: "", setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
       end(value = "") { this.body += String(value); this.finished = true; } };
@@ -1084,14 +1120,14 @@ test("LAN UI POST bodies are bounded by requestBytes independently of responseBy
   const over = "x".repeat(100);
   const denied = await invoke(gateway, {
     method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: over,
-    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(over))],
+    headers: ["Origin", lanOrigin, "Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(over))],
   });
   assertDenied(denied);
   assert.equal(calls.length, 0);
   const atLimit = "y".repeat(64);
   const forwarded = await invoke(gateway, {
     method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: atLimit,
-    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(atLimit))],
+    headers: ["Origin", lanOrigin, "Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(atLimit))],
   });
   assert.equal(forwarded.statusCode, 200);
   assert.equal(calls.length, 1);
@@ -1106,7 +1142,7 @@ test("LAN UI POST over the default 1 MiB request bound is denied", async () => {
   const over = "x".repeat(1024 * 1024 + 1);
   const denied = await invoke(gateway, {
     method: "POST", host: lanAuthority, url: `${capabilityPath}/floors/1/talk`, body: over,
-    headers: ["Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(over))],
+    headers: ["Origin", lanOrigin, "Content-Type", "application/json", "Content-Length", String(Buffer.byteLength(over))],
   });
   assertDenied(denied);
   assert.equal(calls.length, 0);
@@ -1323,7 +1359,7 @@ test("LAN UI bounds request bodies by content-length", async () => {
   const { calls, gateway } = uiFixture();
   const res = await invoke(gateway, {
     method: "POST", host: lanAuthority, url: `${capabilityPath}/upload`,
-    headers: ["Content-Type", "application/json", "Content-Length", String(1024 * 1024 + 1)],
+    headers: ["Origin", lanOrigin, "Content-Type", "application/json", "Content-Length", String(1024 * 1024 + 1)],
     body: "x",
   });
   assertDenied(res);
@@ -1341,7 +1377,7 @@ test("LAN UI denies a truncated request body after the read with zero upstream c
   const { calls, gateway } = uiFixture();
   const req = Readable.from([Buffer.from("short")]); // 5 bytes delivered, 10 declared
   Object.assign(req, { method: "POST", url: `${capabilityPath}/floors/1/talk`,
-    rawHeaders: ["Host", lanAuthority, "Content-Type", "application/json", "Content-Length", "10"],
+    rawHeaders: ["Host", lanAuthority, "Origin", lanOrigin, "Content-Type", "application/json", "Content-Length", "10"],
     socket: { remoteAddress: "10.0.0.2" } });
   const res = { headers: {}, body: "", setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
     end(value = "") { this.body += String(value); this.finished = true; } };
@@ -1425,7 +1461,8 @@ test("LAN UI forwards bodyless 204/205 and HEAD without Content-Type but still d
     const { gateway } = uiFixture({
       transport: async () => ({ statusCode: status, headers, body: Readable.from([]) }),
     });
-    const res = await invoke(gateway, { method, host: lanAuthority, url: `${capabilityPath}/action` });
+    const res = await invoke(gateway, { method, host: lanAuthority, url: `${capabilityPath}/action`,
+      headers: method === "POST" ? ["Origin", lanOrigin] : [] });
     assert.equal(res.statusCode, status);
     assert.equal(res.headers["content-type"], headers["content-type"]);
     assert.equal(res.headers.connection, "close");
