@@ -941,6 +941,8 @@ test("LAN UI action POST satisfies Tower's exact loopback Origin rule", async ()
   assert.equal(res.statusCode, 202);
   assert.equal(res.body, '{"accepted":true}');
   assert.equal(res.headers["content-type"], "application/json");
+  assert.equal(calls[0].headers.origin, new URL(calls[0].url).origin,
+    "forwarded Origin must match the transport destination");
   assert.deepEqual(calls, [{ url: `${target.url}api/action`, method: "POST", body,
     headers: { origin: upstreamOrigin, "content-type": "application/json",
       "content-length": String(Buffer.byteLength(body)) } }]);
