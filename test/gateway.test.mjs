@@ -1148,7 +1148,15 @@ test("LAN UI SSE relays honor the streams limit and release slots on completion"
     return { res, done: gateway.handler(req, res) };
   };
   const works = Array.from({ length: 17 }, start);
-  await flush(); await flush();
+  // Bounded readiness retry replaces two fixed flush() ticks (advisory L39
+  // R3-002): wait until every request has reached its outcome — relay
+  // (headersSent) or denial (finished) — then assert readiness explicitly
+  // instead of racing a fixed number of event-loop turns.
+  for (let attempt = 0;
+       attempt < 50 && !works.every(work => work.res.headersSent || work.res.finished);
+       attempt++) await flush();
+  assert.ok(works.every(work => work.res.headersSent || work.res.finished),
+    "every request must reach relay or denial");
   assert.equal(bodies.length, 17);
   const relayed = works.filter(work => work.res.headersSent);
   const denied = works.filter(work => !work.res.headersSent);
@@ -1163,7 +1171,7 @@ test("LAN UI SSE relays honor the streams limit and release slots on completion"
   await Promise.all(relayed.map(work => work.done));
   for (const work of relayed) assert.equal(work.res.chunks.join(""), "data: tick\n\n");
   const next = start();
-  await flush();
+  for (let attempt = 0; attempt < 50 && !next.res.headersSent; attempt++) await flush();
   assert.equal(next.res.headersSent, true);
   bodies[bodies.length - 1].end();
   await next.done;
@@ -1319,6 +1327,29 @@ test("LAN UI bounds request bodies by content-length", async () => {
     body: "x",
   });
   assertDenied(res);
+  assert.equal(calls.length, 0);
+});
+
+// Advisory pin (issue #8, R3-4): a POST whose declared Content-Length exceeds
+// the delivered bytes must be denied by the content-length mismatch check that
+// runs AFTER the body is read (it compares body.length), with zero upstream
+// calls. Pinning (passes on current code — the mismatch deny after the UI body
+// read existed untested). The req/res are built inline so the test can observe
+// that the body WAS read before the deny (the unread-body test above observes
+// the opposite for early denies).
+test("LAN UI denies a truncated request body after the read with zero upstream calls", async () => {
+  const { calls, gateway } = uiFixture();
+  const req = Readable.from([Buffer.from("short")]); // 5 bytes delivered, 10 declared
+  Object.assign(req, { method: "POST", url: `${capabilityPath}/floors/1/talk`,
+    rawHeaders: ["Host", lanAuthority, "Content-Type", "application/json", "Content-Length", "10"],
+    socket: { remoteAddress: "10.0.0.2" } });
+  const res = { headers: {}, body: "", setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+    end(value = "") { this.body += String(value); this.finished = true; } };
+  await gateway.handler(req, res);
+  assert.equal(res.statusCode, 400);
+  assertDenied(res);
+  assert.equal(res.body, '{"error":"Request denied"}');
+  assert.equal(req.readableEnded, true, "the mismatch deny runs after the body is read");
   assert.equal(calls.length, 0);
 });
 
@@ -1532,6 +1563,42 @@ test("LAN UI serves the fallback CSP for non-HTML upstream responses too", async
   assert.equal(res.headers["content-security-policy"], dashboardCsp);
 });
 
+// Advisory pin (issue #8, R3-2 boundary): a buffered UI response of EXACTLY
+// limits.responseBytes bytes must succeed and deliver the full body. Pinning
+// (passes on current code). The one-byte-over denial is already pinned by the
+// `"x".repeat(65)` case (limits.responseBytes = 64) in "proxy buffers and
+// rejects redirects, oversized bodies, failures and capability leaks", and the
+// far-over denial by "LAN UI buffered body over responseBytes yields only the
+// standard denial"; only the at-limit success was untested.
+test("LAN UI buffered response of exactly responseBytes bytes is delivered in full", async () => {
+  const body = "x".repeat(64);
+  const upstreamCalls = [];
+  const { gateway } = uiFixture({
+    limits: { responseBytes: 64 },
+    transport: async () => { upstreamCalls.push(1); return { statusCode: 200,
+      headers: { "content-type": "text/html; charset=utf-8" }, body: Readable.from([Buffer.from(body)]) }; },
+  });
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, body);
+  assert.equal(res.bytes, 64);
+  assert.equal(upstreamCalls.length, 1);
+});
+
+// Advisory pin (issue #8, R3-5/R4-003): a successful proxied UI response is
+// deliberately sent with Connection: close (untrusted LAN, socket-registry
+// simplicity, deny-safety). Pinning (passes on current code): the 204/205/HEAD
+// success paths already assert it; this pins the ordinary 200-with-body proxied
+// UI response too.
+test("LAN UI proxied 200 response carries Connection: close", async () => {
+  const { calls, gateway } = uiFixture();
+  const res = await invoke(gateway, { host: lanAuthority, url: `${capabilityPath}/` });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body, "<html>dashboard</html>");
+  assert.equal(res.headers.connection, "close");
+  assert.equal(calls.length, 1);
+});
+
 // Pinning tests for the UI response-phase ordering fix (NOT RED: both pass
 // before and after the change). Before it, the UI response phase wrote
 // upstream-derived headers and a 2xx statusCode before validating the buffered
@@ -1565,6 +1632,43 @@ test("LAN UI buffered body over responseBytes yields only the standard denial", 
   assert.equal(res.body.includes("<html>"), false);
 });
 
+// Tripwire (advisory L39 R3-001): the final-header pins above cannot catch a
+// write-before-validate regression, because deny() overwrites every header
+// name before res.end() — the observable denial map is identical either way.
+// This records EVERY setHeader call in order on the res for the buffered
+// over-limit denial path and asserts that no recorded call ever carries an
+// upstream-derived value (the upstream's text/html content-type). Passes on
+// current code (all fallible validation runs before the first res.setHeader);
+// fails if the response writes move back before the body validation, because
+// the upstream content-type would then appear among the recorded calls even
+// though deny() later overwrites it.
+test("LAN UI over-limit denial never writes an upstream-derived header (order-sensitive)", async () => {
+  const upstreamHeaders = { "content-type": "text/html; charset=utf-8" };
+  const upstreamValues = new Set(Object.values(upstreamHeaders).map(String));
+  const { gateway } = uiFixture({
+    limits: { responseBytes: 64 },
+    transport: async () => ({ statusCode: 200, headers: upstreamHeaders,
+      body: Readable.from(["<html>" + "x".repeat(128) + "</html>"]) }),
+  });
+  const req = Readable.from([]);
+  Object.assign(req, { method: "GET", url: `${capabilityPath}/`,
+    rawHeaders: ["Host", lanAuthority], socket: { remoteAddress: "10.0.0.2" } });
+  const recorded = [];
+  const res = { headers: {}, body: "",
+    setHeader(key, value) { recorded.push([key, value]); this.headers[key.toLowerCase()] = value; },
+    end(value = "") { this.body += String(value); this.finished = true; } };
+  await gateway.handler(req, res);
+  assert.equal(res.statusCode, 400);
+  assert.deepEqual(res.headers, denialHeaders);
+  assert.equal(res.body, '{"error":"Request denied"}');
+  assert.ok(recorded.length >= Object.keys(denialHeaders).length,
+    "deny() must still write the full denial header set");
+  for (const [name, value] of recorded) {
+    assert.equal(upstreamValues.has(String(value)), false,
+      `denial path wrote an upstream-derived header before deny(): ${name}: ${String(value)}`);
+  }
+});
+
 test("LAN UI SSE stream-cap denial is the standard 400 while the first relay keeps streaming", async () => {
   const bodies = [];
   const { gateway } = uiFixture({
@@ -1592,7 +1696,9 @@ test("LAN UI SSE stream-cap denial is the standard 400 while the first relay kee
     return { res, done: gateway.handler(req, res) };
   };
   const first = start();
-  await flush(); await flush();
+  // Bounded readiness retry replaces the two fixed flush() ticks (advisory
+  // L39 R3-002), same pattern as the SSE-relay test above.
+  for (let attempt = 0; attempt < 50 && !first.res.headersSent; attempt++) await flush();
   assert.equal(first.res.headersSent, true);
   const second = start();
   await second.done;
