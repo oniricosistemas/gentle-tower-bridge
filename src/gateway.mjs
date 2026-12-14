@@ -119,9 +119,10 @@ function admission(req, config) {
       (headers.connection !== undefined && !/^(?:close|keep-alive)$/i.test(headers.connection)) ||
       (headers["content-length"] !== undefined && !/^(?:0|[1-9][0-9]*)$/.test(headers["content-length"]))) return null;
   if (uiCandidate) {
-    // Browser navigation carries no Authorization. Origin must be absent or the
-    // exact same-origin HTTP origin of this listener; never the origins list.
-    if (headers.origin !== undefined && headers.origin !== `http://${authority}`) return null;
+    // UI POSTs require this listener's exact LAN origin; reads may omit it.
+    // The API origins list never grants UI admission.
+    if ((req.method === "POST" || headers.origin !== undefined) &&
+        headers.origin !== `http://${authority}`) return null;
     if (!["GET", "HEAD", "POST"].includes(req.method)) return null;
     if (Number(headers["content-length"] ?? 0) > limits.requestBytes) return null;
     // Only POST may carry a body; GET/HEAD framing stays unambiguous.
@@ -487,7 +488,8 @@ export function createGateway(options = {}) {
           return;
         }
         const target = parseTowerAnnouncement(JSON.stringify(targetValue));
-        const capability = new URL(target.url).pathname.replace(/\/$/, "");
+        const targetUrl = new URL(target.url);
+        const capability = targetUrl.pathname.replace(/\/$/, "");
         // A non-root capability prefix is required for the subtree gate to mean anything.
         if (capability === "" || !capability.startsWith("/")) return deny(res);
         const pathOnly = request.url.split("?")[0];
@@ -515,12 +517,12 @@ export function createGateway(options = {}) {
           previous = next;
         }
         if (!stable) return deny(res);
-        const destination = new URL(request.url, target.url);
+        const destination = new URL(request.url, targetUrl);
         // The WHATWG parser resolves percent-encoded dot segments, so the raw
         // check above is not enough: re-check the normalized destination so no
         // spelling can leave the live capability subtree.
         const normalizedPath = destination.pathname.replace(/\/$/, "");
-        if (destination.origin !== new URL(target.url).origin ||
+        if (destination.origin !== targetUrl.origin ||
             (normalizedPath !== capability && !normalizedPath.startsWith(`${capability}/`))) return deny(res);
         // Only a request that will actually be forwarded is read: buffering the
         // body before the Tower/capability checks lets a LAN client pin up to
@@ -536,6 +538,8 @@ export function createGateway(options = {}) {
         for (const [key, value] of Object.entries(request.headers)) {
           if (!UI_REQUEST_STRIPPED.test(key)) forward[key] = value;
         }
+        // Tower checks POST Origin against its own loopback origin, not the LAN origin.
+        if (request.method === "POST") forward.origin = targetUrl.origin;
         if (body.length) forward["content-length"] = String(body.length);
         upstream = await cancellable(() => transport(destination, {
           method: request.method, headers: forward, body: body.length ? body : undefined,
